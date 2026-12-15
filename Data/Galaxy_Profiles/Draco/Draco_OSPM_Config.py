@@ -1,9 +1,8 @@
 # ========================================================================================================================
 # OSPM_Config_Center — Draco
-# Galaxy-specific configuration only.
-# Shared solver, orbit-library, AI, deck, and runtime defaults come from OSPM/load_config.py.
 # ========================================================================================================================
 from pathlib import Path
+
 LOCAL_DEBUG = False
 RUN_MODE = "ai"
 PROFILE_ROOT = Path(__file__).resolve().parent
@@ -11,38 +10,35 @@ if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-# NEXT MANUAL RUNS
-#INITIAL_THETA = [129.033756, 2311.794107, 1.011206e6, 0.1]
-INITIAL_THETA = [18.262955, 132.433577, 0.0, 1.379240]
-
+INITIAL_THETA = [129.033756, 2311.794107, 1.011206e6, 0.1]
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
-V_SYS_KMS = -291.68214888089926
 
-# Hard heliocentric velocity selection applied when constructing the Draco sample.
+MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
+MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "manual_runs" / f"draco_{MANUAL_RUN_ID}.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production2.csv"
+
+V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
 LOSVD_SELECTION_VMAX_HELIO_KMS = -250.0
-# OSPM LOSVD velocities are systemic-centered, so transform the actual
-# observational selection boundaries into the model velocity frame.
 LOSVD_VMIN_KMS = LOSVD_SELECTION_VMIN_HELIO_KMS - V_SYS_KMS
 LOSVD_VMAX_KMS = LOSVD_SELECTION_VMAX_HELIO_KMS - V_SYS_KMS
 LOSVD_NVBIN = 21
 VELOCITY_EDGES_MPS = [1.0e3 * (LOSVD_VMIN_KMS + i * (LOSVD_VMAX_KMS - LOSVD_VMIN_KMS) / LOSVD_NVBIN) for i in range(LOSVD_NVBIN + 1)]
+
 CONFIG = {
     "LOCAL_DEBUG": LOCAL_DEBUG,
     "FIXED_THETA": FIXED_THETA,
     "RUN_MODE" : RUN_MODE,
-    # Halo and search space
     "HALO_TYPE": "nonsingular_isothermal",
     "HALO_PARAMETERIZATION": "v0_rc",
     "PARAMETER_NAMES": ["v0", "r_c", "MBH", "ML"],
     "INITIAL_THETA": INITIAL_THETA,
     "THETA_BOUNDS": [
-        (0.0, 160.0),       # v0 [km/s]
-        (25.0, 3500.0),     # r_c [pc]
-        (0.0, 3e6),         # MBH [Msun]
-        (0.1, 6.0),         # M/L
+        (0.0, 160.0),
+        (25.0, 3500.0),
+        (0.0, 3e6),
+        (0.1, 6.0),
     ],
-    # Galaxy geometry
     "RA0_DEG": 260.0517,
     "DEC0_DEG": 57.9153,
     "DISTANCE_PC": 76000.0,
@@ -52,8 +48,6 @@ CONFIG = {
     "R_MAX_STARS_PC": 1500.0,
     "INCLINATION_DEG": 78.0,
     "V_SYS_KMS": V_SYS_KMS,
-    # Intrinsic tracer constraint.
-    # Keep the current force/tracer grids fixed while changing only the LOSVD representation.
     "TRACER_CONSTRAINT_MODE": "density_3d",
     "STELLAR_MODEL": {
         "type": "karl_light_grid",
@@ -98,46 +92,29 @@ CONFIG = {
         "abel_outer_transition_sigma": 5.0,
         "abel_outer_tail_points": 6,
     },
-    # Draco data contract
     "STAR_R_COL": "r_pc",
     "STAR_V_COL": "vlos",
     "STAR_VERR_COL": "vlos_err",
     "RA_COL": "ra",
     "DEC_COL": "dec",
     "VLOS_COL": "vlos",
-    # Observed products
     "SURFACE_BRIGHTNESS_CSV": str(PROFILE_ROOT / "Draco_surface_brightness.csv"),
     "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Draco_losvd_bins.csv"),
     "DATA_CSV": str(PROFILE_ROOT / "Draco_stars.csv"),
-    # Active resolved-star LOSVD representation.
-    # Patch 2 retains the radial x velocity LOSVD bins, but interprets
-    # the observed hard counts with a multinomial likelihood. The Draco stellar
-    # sample was constructed with an explicit heliocentric velocity cut of
-    # [-330,-250] km/s, so the model likelihood is conditioned on passing that
-    # selection rather than treating probability outside the cut as observed zero counts.
     "LOSVD_TARGET_MODE": "resolved_stars",
     "LOSVD_FIT_STATISTIC": "legacy_chi2",
     "LOSVD_CONDITIONING": "none",
+    "LOSVD_CIRCULAR_PHOTOMETRY": True,
     "KARL_DELTA_STATISTIC_ITER_TOL": 0.3,
     "KARL_OBSERVABLES_CSV": str(KARL_OBSERVABLES_CSV),
-    # The 21 velocity bins span the actual sample-selection interval after
-    # transforming the original heliocentric [-330,-250] km/s cut into the
-    # systemic-centered velocity frame used internally by OSPM.
     "NVBIN": LOSVD_NVBIN,
     "VELOCITY_EDGES": VELOCITY_EDGES_MPS,
-    # Retained for compatibility/legacy diagnostics. KDE/bootstrap smoothing
-    # is not used by the active hard-count resolved-star likelihood.
     "KARL_RESOLVED_KDE_GRID": 17,
     "KARL_RESOLVED_KDE_WIDTH_BINS": 3.0,
     "KARL_RESOLVED_VMIN_KMS": LOSVD_VMIN_KMS,
     "KARL_RESOLVED_VMAX_KMS": LOSVD_VMAX_KMS,
     "KARL_RESOLVED_BOOTSTRAPS": 300,
     "KARL_RESOLVED_ENVELOPE_FLOOR": 0.003,
-    # Galaxy-specific inputs for OSPM/Data_Prep/build_karl_observables.py.
-    # Existing Draco kinematic bins are the radial grid and aperture authority.
-    # Resolved-star LOS velocities use no seeing convolution.
-    # The active Patch 2 velocity grid spans Draco's known selection interval.
-    # The consolidated Gaussian CSV remains a legacy/diagnostic product.
     "KARL_OBSERVABLES": {
         "output_csv": str(KARL_OBSERVABLES_CSV),
         "surface_brightness_radius_col": "R_pc",
@@ -154,17 +131,24 @@ CONFIG = {
         "losvd_center_mode": "systemic",
         "losvd_shape": "gaussian",
     },
-    # Draco needs the longer weight solve.
-    "MAXITER": 4000,           # Draco numerical domain
+    "NORBIT": 11776,
+    "ORBIT_RMAX_PC": 5000.0,
+    "ORBIT_EXTRA_SHELLS": 24,
+    "ORBIT_PROJECTION_NPHI": 8,
+    "MAXITER": 4000,
     "MIN_DISTANCE": 1e-6,
     "MAX_DISTANCE": 5e3,
-    "POTENTIAL_EXTENT": 10.0,  # Draco search behavior
+    "POTENTIAL_EXTENT": 10.0,
     "MBH_LOG_FLOOR": 1.0e3,
-    "MBH_ZERO_FRACTION": 0.10, # Draco-specific runtime overrides
+    "MBH_ZERO_FRACTION": 0.10,
+    "MAX_RUNS": 120,
+    "BATCH_SIZE": 10,
+    "MIN_BATCH_SIZE": 10,
+    "MAX_BATCH_SIZE": 10,
     "CHUNK_SIZE": 10,
     "CSV_FLUSH_INTERVAL": 10,
     "EVAL_TIMEOUT_S": 1200.0,
     "PEN_SPHERE_STRENGTH": 200,
-    "EVAL_VARIANTS": ["full"], # Run identity
-    "CSV_PATH": str(PROFILE_ROOT / "default" / "draco_chi2_RoV_production.csv"),
+    "EVAL_VARIANTS": ["full"],
+    "CSV_PATH": str(MANUAL_CSV_PATH if LOCAL_DEBUG else PRODUCTION_CSV_PATH),
 }

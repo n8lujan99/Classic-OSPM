@@ -390,14 +390,27 @@ function build_expanded_weights_initial(w_orbit::Vector{Float64}, A_losvd::Matri
     return vcat(w_orbit, slack)
 end
 
-function spear_build_Am(Cm::Matrix{Float64}, ddS::Vector{Float64}; floor::Float64=DEFAULT_ENTROPY_FLOOR)
+function spear_build_Am(Cm::Matrix{Float64}, ddS::Vector{Float64}; floor::Float64=DEFAULT_ENTROPY_FLOOR, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing)
     Narr, nvar = size(Cm)
     length(ddS) == nvar || error("ddS length must match Cm columns")
     invdd = Vector{Float64}(undef, nvar)
     @inbounds for j in 1:nvar
         invdd[j] = 1.0 / _spear_safe_ddS(ddS[j]; floor=floor)
     end
-    return Cm * Diagonal(invdd) * transpose(Cm)
+    if weighted_workspace === nothing
+        return Cm * Diagonal(invdd) * transpose(Cm)
+    end
+
+    size(weighted_workspace) == size(Cm) || error("SPEAR workspace dimensions do not match Cm")
+
+    @inbounds for j in 1:nvar
+        scale = invdd[j]
+        @simd for i in 1:Narr
+            weighted_workspace[i, j] = Cm[i, j] * scale
+        end
+    end
+
+    return weighted_workspace * transpose(Cm)
 end
 
 function spear_rhs!(delY::Vector{Float64}, Cm::Matrix{Float64}, dS::Vector{Float64}, ddS::Vector{Float64}; floor::Float64=DEFAULT_ENTROPY_FLOOR)
@@ -426,14 +439,20 @@ function spear_delta_w(Cm::Matrix{Float64}, lambda::Vector{Float64}, dS::Vector{
     return dw
 end
 
-function _solve_spear_system(Am::Matrix{Float64}, rhs::Vector{Float64})
+function _solve_spear_system(Am::Matrix{Float64}, rhs::Vector{Float64}; factor_workspace::Union{Nothing,Matrix{Float64}}=nothing)
     size(Am, 1) == size(Am, 2) || error("SPEAR Am must be square")
     size(Am, 1) == length(rhs) || error("SPEAR Am and rhs dimensions do not match")
     isempty(rhs) && return Float64[]
     all(isfinite, Am) || error("SPEAR Am contains nonfinite values")
     all(isfinite, rhs) || error("SPEAR rhs contains nonfinite values")
 
-    F = bunchkaufman(Symmetric(Am); check=false)
+    if factor_workspace !== nothing && size(factor_workspace, 1) == size(Am, 1) && size(factor_workspace, 2) >= size(Am, 2)
+        factor_buffer = @view factor_workspace[:, 1:size(Am, 2)]
+        copyto!(factor_buffer, Am)
+        F = bunchkaufman!(Symmetric(factor_buffer); check=false)
+    else
+        F = bunchkaufman(Symmetric(Am); check=false)
+    end
     lambda = F \ rhs
     all(isfinite, lambda) || error("SPEAR solve produced nonfinite multipliers")
     return Vector{Float64}(lambda)
@@ -442,7 +461,7 @@ end
 function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light_target::Vector{Float64}, light_sigma::Vector{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64};
     Nspatial::Int, Nvbin::Int, alphat::Float64=DEFAULT_ALPHAT, light_rel_tol::Float64=DEFAULT_LIGHT_REL_TOL, light_sigma_tol::Float64=2.0, delta_chi2_iter_tol::Float64=DEFAULT_DELTA_CHI2_ITER_TOL, wphase=nothing,
     maxiter::Int=DEFAULT_MAXITER, seed::UInt=UInt(0), entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, apfac::Float64=DEFAULT_APFAC, return_diag::Bool=false, rcond_every::Int=250,
-    rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10)
+    rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, require_total_normalization::Bool=true, alpha_schedule=nothing, reuse_spear_workspace::Bool=true)
 
     Nlight, Norbit = size(A_light)
     Nlosvd, Norbit2 = size(A_losvd)
@@ -460,8 +479,9 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
     wphase_diag = wphase_diagnostics(wp; paired=true)
     w = fill(1.0 / Norbit, Norbit)
 
-    enforce_normalization = !_expanded_light_implies_normalization(A_light, light_target)
+    enforce_normalization = require_total_normalization && !_expanded_light_implies_normalization(A_light, light_target)
     Cm = build_expanded_Cm_with_losvd_slack(A_light, A_losvd; enforce_normalization=enforce_normalization)
+    weighted_workspace = reuse_spear_workspace ? similar(Cm) : nothing
     target_base = build_expanded_target(light_target, losvd_target; enforce_normalization=enforce_normalization)
     w_all = build_expanded_weights_initial(w, A_losvd, losvd_target)
     initial_losvd = losvd_chi2_state(A_losvd, w, losvd_target, losvd_sigma, Nspatial, Nvbin)
@@ -485,15 +505,32 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
     converged = false
     ok = true
 
+    alphas = alpha_schedule === nothing ? Float64[alphat] : Float64.(collect(alpha_schedule))
+    if alpha_schedule !== nothing
+        isempty(alphas) && error("Alpha schedule cannot be empty")
+        all(isfinite, alphas) && all(>(0.0), alphas) || error("Invalid alpha schedule")
+        all(>(0.0), diff(alphas)) || error("Alpha schedule must be strictly increasing")
+        alphas[end] == alphat || error("Alpha schedule must end at alphat")
+    end
+
+    alpha_stage = 1
+    alpha_current = alphas[1]
+    alpha_completed = Float64[]
+    alpha_stage_iterations = Int[]
+    stage_first_iter = 1
+
+    length(alphas) > 1 && println("[ALPHA SCHEDULE] ", alphas)
+
     for iter in 1:maxiter
         iterations = iter
+        alpha_current = alphas[alpha_stage]
         compute_rcond = iter == 1 || iter == maxiter || iter % rcond_every == 0
         w_all_new, step_ok, sdiag = spear_step_light_losvd(
             w_all, Norbit, Cm, target_base, A_losvd, losvd_target, losvd_sigma, wp;
-            Nlight=Nlight, Nspatial=Nspatial, Nvbin=Nvbin, alphat=alphat, apfac=apfac,
+            Nlight=Nlight, Nspatial=Nspatial, Nvbin=Nvbin, alphat=alpha_current, apfac=apfac,
             entropy_floor=entropy_floor, compute_rcond=compute_rcond, rcond_warn=rcond_warn,
             print_consistency=(iter == 1), active_bound=active_bound,
-            max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol)
+            max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol, weighted_workspace=weighted_workspace)
         last_diag = sdiag
         iter == 1 && (raw_spear_diag = sdiag.raw_spear_diag)
         isfinite(sdiag.rcond_est) && (last_rcond_est = sdiag.rcond_est)
@@ -528,7 +565,7 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
         slack_residual_l2 = norm(slack_current .- losvd_state.residual)
         slack_scale = max(1.0, norm(slack_current), norm(losvd_state.residual))
         slack_consistent = slack_residual_l2 <= light_rel_tol * slack_scale
-        normalized = abs(sum(w_current) - 1.0) <= light_rel_tol
+        normalized = !require_total_normalization || abs(sum(w_current) - 1.0) <= light_rel_tol
 
         println("[WEIGHT PROGRESS] iteration=", iter,
             " active_passes=", sdiag.active_passes,
@@ -557,6 +594,29 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
         end
 
         if light_constraint_ok && slack_consistent && normalized && delta_chi2_iteration <= delta_chi2_iter_tol
+            push!(alpha_completed, alpha_current)
+            push!(alpha_stage_iterations, iter - stage_first_iter + 1)
+
+            if length(alphas) > 1
+                println("[ALPHA STAGE COMPLETE] stage=", alpha_stage, "/", length(alphas), " alpha=", alpha_current, " iteration=", iter, " chi2=", chi2_losvd_current, " light_error=", max_light_relative_residual_value)
+            end
+
+            if alpha_stage < length(alphas)
+                if iter == maxiter
+                    ok = false
+                    failure_reason = :alpha_schedule_incomplete
+                    break
+                end
+
+                alpha_stage += 1
+                stage_first_iter = iter + 1
+                previous_chi2_losvd = chi2_losvd_current
+
+                println("[ALPHA CONTINUATION] next_alpha=", alphas[alpha_stage])
+
+                continue
+            end
+
             converged = true
             break
         end
@@ -592,7 +652,7 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
     slack_scale = final_losvd === nothing ? Inf : max(1.0, norm(slack), norm(final_losvd.residual))
     slack_consistent = finite_state && slack_residual_l2 <= light_rel_tol * slack_scale
     normalization_error = finite_state ? abs(sum(w) - 1.0) : Inf
-    normalized = normalization_error <= light_rel_tol
+    normalized = finite_state && (!require_total_normalization || normalization_error <= light_rel_tol)
     light_residual_l2 = finite_state ? norm(light_target .- A_light * w) : Inf
 
     max_light_relative_residual_value = finite_state ? max_light_relative_residual(A_light, w, light_target) : Inf
@@ -622,10 +682,12 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
 
     if return_diag
         ent = finite_state ? entropy_value(w, wp; entropy_floor=entropy_floor) : -Inf
-        losvd_penalty = alphat * chi2_losvd
+        losvd_penalty = alpha_current * chi2_losvd
         diag = (
             entropy=ent, chi=chi2_losvd, chi_losvd=chi2_losvd, profit=ent-losvd_penalty,
-            alphat=alphat, losvd_penalty=losvd_penalty, chi_slack=losvd_penalty,
+            alphat=alpha_current, losvd_penalty=losvd_penalty, chi_slack=losvd_penalty,
+            alpha_requested=alphat, alpha_schedule=alphas, alpha_completed=alpha_completed,
+            alpha_stage_iterations=alpha_stage_iterations, alpha_schedule_complete=length(alpha_completed) == length(alphas),
             slack_to_losvd=chi2_losvd > 0.0 ? losvd_penalty / chi2_losvd : NaN,
             fracnew=final_losvd === nothing ? Float64[] : final_losvd.fracnew,
             fracnew_min=final_losvd === nothing ? NaN : minimum(final_losvd.fracnew),
@@ -662,6 +724,7 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
             slack_max_abs=finite_state && !isempty(slack) ? maximum(abs.(slack)) : 0.0,
             N_slack=Nlosvd,
             normalization_row_enforced=enforce_normalization,
+            total_normalization_required=require_total_normalization,
             n_active_bound=count(active_bound),
             active_passes=last_diag === nothing ? 0 : last_diag.active_passes,
             wphase_required=true,
@@ -691,7 +754,7 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
     return w, solver_converged
 end
 
-function spear_step_light_losvd(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target_base::Vector{Float64}, A_losvd::Matrix{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64}, wphase_orbit::Vector{Float64}; Nlight::Int, Nspatial::Int, Nvbin::Int, alphat::Float64=DEFAULT_ALPHAT, apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, print_consistency::Bool=false, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10)
+function spear_step_light_losvd(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target_base::Vector{Float64}, A_losvd::Matrix{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64}, wphase_orbit::Vector{Float64}; Nlight::Int, Nspatial::Int, Nvbin::Int, alphat::Float64=DEFAULT_ALPHAT, apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, print_consistency::Bool=false, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing)
     Narr, nvar = size(Cm)
     Nlosvd, Norbit2 = size(A_losvd)
 
@@ -708,7 +771,7 @@ function spear_step_light_losvd(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{
     target = copy(target_base)
     target[(Nlight + 1):(Nlight + Nlosvd)] .= losvd_state.effective_target
     raw_diag = print_consistency ? spear_consistency_diagnostic(w_all, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor) : nothing
-    update_diag = spear_update_expanded(w_all, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor, compute_rcond=compute_rcond, rcond_warn=rcond_warn, active_bound=active, max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol)
+    update_diag = spear_update_expanded(w_all, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor, compute_rcond=compute_rcond, rcond_warn=rcond_warn, active_bound=active, max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol, weighted_workspace=weighted_workspace)
     wnew = Vector{Float64}(update_diag.w)
     finite_state = all(isfinite, wnew)
     positive_orbits = finite_state && all(>(0.0), @view wnew[1:Norbit])
@@ -812,7 +875,7 @@ function build_expanded_entropy_derivatives(w_all::Vector{Float64}, Norbit::Int,
     return entropy, chi_slack, dS, ddS
 end
 
-function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target::Vector{Float64}, dS::Vector{Float64}, ddS::Vector{Float64}; apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, step_safety::Float64=DEFAULT_STEP_SAFETY, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10)
+function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target::Vector{Float64}, dS::Vector{Float64}, ddS::Vector{Float64}; apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, step_safety::Float64=DEFAULT_STEP_SAFETY, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing)
     Narr, nvar = size(Cm)
     length(w_all) == nvar || error("w_all length must match Cm columns")
     0 < Norbit <= nvar || error("Norbit must be between 1 and length(w_all)")
@@ -827,10 +890,10 @@ function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{F
     model = Cm * w_all
     base_delY = target .- model
     rhs = copy(base_delY)
-    Am = spear_build_Am(Cm, ddS; floor=entropy_floor)
+    Am = spear_build_Am(Cm, ddS; floor=entropy_floor, weighted_workspace=weighted_workspace)
     spear_rhs!(rhs, Cm, dS, ddS; floor=entropy_floor)
 
-    lambda = _solve_spear_system(Am, rhs)
+    lambda = _solve_spear_system(Am, rhs; factor_workspace=weighted_workspace)
     dw = spear_delta_w(Cm, lambda, dS, ddS; floor=entropy_floor)
     all(isfinite, dw) || error("SPEAR direction contains nonfinite values")
 
@@ -901,7 +964,7 @@ function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{F
     #println("[WEIGHT FILTER] requested_step=", apfac, " applied_step=", apfac, " filtered_orbits=", n_filtered_to_floor, " filter_tiny=", DEFAULT_FILTER_TINY, " raw_min_orbit_weight=", initial_min_trial_weight, " min_updated_orbit_weight=", min_updated_orbit_weight, " rcond_est=", rcond_est)
 
     return (
-        w=Vector{Float64}(wnew), dw=Vector{Float64}(dw), lambda=Vector{Float64}(lambda), Am=Matrix{Float64}(Am), rhs=Vector{Float64}(rhs),
+        w=Vector{Float64}(wnew), dw=Vector{Float64}(dw), lambda=Vector{Float64}(lambda), Am=(weighted_workspace === nothing ? Matrix{Float64}(Am) : Am), rhs=Vector{Float64}(rhs),
         active_bound=falses(Norbit), active_set_stabilized=true, active_set_failure_reason=:none, active_passes=1,
         cycle_detected=false, cycle_first_pass=0, cycle_repeat_pass=0, recovery_locked_final=0, recovery_lock_peak=0, multi_release_recovery_total=0,
         n_active_bound=0, n_free_orbits_final=Norbit, n_activated_total=0, activated_events_total=0, boundary_events_total=0,

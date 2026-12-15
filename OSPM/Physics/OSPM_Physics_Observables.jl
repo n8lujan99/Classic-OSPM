@@ -1180,6 +1180,96 @@ end
     return out
 end
 
+# Convert elliptical annular luminosities into circular apertures.
+function circular_aperture_photometry(profile, spatial_edges_m::Vector{Float64}, q::Float64; nphi::Int=8192)
+    p = normalize_surface_brightness_profile(profile)
+
+    0.0 < q <= 1.0 || error("Invalid projected photometric axis ratio")
+    nphi > 0 || error("Invalid photometric azimuth sample count")
+
+    rin = Float64.(p[:R_inner_pc])
+    rout = Float64.(p[:R_outer_pc])
+    light = Float64.(p[:light_frac])
+    radial = resolve_spatial_edges(spatial_edges_m) ./ pc
+
+    length(rin) == length(rout) == length(light) || error("Inconsistent photometry arrays")
+    all(isfinite, rin) && all(isfinite, rout) && all(isfinite, light) || error("Nonfinite photometry")
+    all(rin .>= 0.0) && all(rout .> rin) && all(light .>= 0.0) || error("Invalid photometric annuli")
+    all(>(0.0), diff(radial)) || error("Invalid circular aperture edges")
+    isapprox(radial[1], 0.0; atol=1e-8, rtol=0.0) || error("Expected central aperture to begin at zero")
+
+    radial[1] = 0.0
+    area = rout.^2 .- rin.^2
+    Nspatial = length(radial) - 1
+    elliptical = zeros(Float64, Nspatial)
+    cumulative = zeros(Float64, length(radial))
+
+    phi = [2.0 * pi * (k - 0.5) / nphi for k in 1:nphi]
+    factor = sqrt.(cos.(phi).^2 .+ q^2 .* sin.(phi).^2)
+
+    for ib in 1:Nspatial
+        for k in eachindex(light)
+            lo = max(rin[k], radial[ib])
+            hi = min(rout[k], radial[ib + 1])
+            overlap = max(hi^2 - lo^2, 0.0)
+            elliptical[ib] += light[k] * overlap / area[k]
+        end
+    end
+
+    for ir in eachindex(radial)
+        R = radial[ir]
+
+        for k in eachindex(light)
+            fraction_sum = 0.0
+
+            for g in factor
+                a = R / g
+                fraction_sum += clamp((a^2 - rin[k]^2) / area[k], 0.0, 1.0)
+            end
+
+            cumulative[ir] += light[k] * fraction_sum / nphi
+        end
+    end
+
+    circular = diff(cumulative)
+
+    all(>(0.0), elliptical) || error("Nonpositive elliptical aperture luminosity")
+    all(>(0.0), circular) || error("Nonpositive circular aperture luminosity")
+
+    return (elliptical=elliptical, circular=circular, scale=circular ./ elliptical)
+end
+
+function apply_circular_losvd_photometry!(target::Vector{Float64}, sigma::Vector{Float64}, counts, profile, spatial_edges_m::Vector{Float64}, Nvbin::Int, q::Float64)
+    photometry = circular_aperture_photometry(profile, spatial_edges_m, q)
+    Nspatial = length(photometry.scale)
+
+    length(target) == length(sigma) == Nspatial * Nvbin || error("Circular LOSVD dimension mismatch")
+    length(counts) == Nspatial || error("Circular LOSVD count dimension mismatch")
+
+    for ib in 1:Nspatial
+        rows = ((ib - 1) * Nvbin + 1):(ib * Nvbin)
+
+        if counts[ib] > 0
+            old_light = sum(@view target[rows])
+            isapprox(old_light, photometry.elliptical[ib]; rtol=1e-8, atol=1e-12) || error("Original LOSVD normalization does not match elliptical photometry in aperture $ib")
+        end
+
+        scale = photometry.scale[ib]
+
+        for row in rows
+            target[row] *= scale
+
+            if sigma[row] != DEFAULT_INVALID_SIGMA_SENTINEL
+                sigma[row] *= scale
+            end
+        end
+    end
+
+    println("[LOSVD PHOTOMETRY] circular=true q=", q, " nphi=8192 scale_min=", minimum(photometry.scale), " scale_max=", maximum(photometry.scale))
+
+    return nothing
+end
+
 function light_target_from_surface_brightness(profile, spatial_edges_m::Vector{Float64}; normalize::Bool=true)
     profile === nothing && error("surface_brightness_profile is required for OSPM; no star-count fallback is allowed")
     p = normalize_surface_brightness_profile(profile)

@@ -8,6 +8,8 @@
 
 module OSPMPhysicsSpherical
 
+import Profile
+
 @info "OSPMPhysicsSpherical OSPM-style loaded from" @__FILE__
 
 using LinearAlgebra, StaticArrays, Statistics, Random, Base.Threads, Optim
@@ -68,7 +70,15 @@ function _observed_targets_for_mode(R_star_m::Vector{Float64}, valid_vlos::Abstr
         return copy(targets.losvd_target), copy(targets.losvd_sigma), projected_light_target, projected_light_sigma, counts_by_spatial, nothing
     end
     if losvd_target_mode === :resolved_stars
-        return observed_targets(R_star_m, valid_vlos, v_star_mps, verr_star_mps, st.spatial_edges, st.velocity_edges; surface_brightness_profile=surface_brightness_profile, light_edges=st.light_edges, target_mode=losvd_target_mode, resolved_kde_grid=resolved_kde_grid, resolved_kde_width_bins=resolved_kde_width_bins, resolved_vmin_kms=resolved_vmin_kms, resolved_vmax_kms=resolved_vmax_kms, resolved_bootstraps=resolved_bootstraps, resolved_envelope_floor=resolved_envelope_floor, return_counts=true)
+        targets = observed_targets(R_star_m, valid_vlos, v_star_mps, verr_star_mps, st.spatial_edges, st.velocity_edges; surface_brightness_profile=surface_brightness_profile, light_edges=st.light_edges, target_mode=losvd_target_mode, resolved_kde_grid=resolved_kde_grid, resolved_kde_width_bins=resolved_kde_width_bins, resolved_vmin_kms=resolved_vmin_kms, resolved_vmax_kms=resolved_vmax_kms, resolved_bootstraps=resolved_bootstraps, resolved_envelope_floor=resolved_envelope_floor, return_counts=true)
+        photometry_q = parse(Float64, get(ENV, "OSPM_LOSVD_CIRCULAR_PHOTOMETRY_Q", "0"))
+
+        if photometry_q > 0.0
+            st.tracer_constraint_mode === :density_3d || error("Circular LOSVD photometry requires density_3d constraints")
+            apply_circular_losvd_photometry!(targets[1], targets[2], targets[5], surface_brightness_profile, st.spatial_edges, length(st.velocity_edges) - 1, photometry_q)
+        end
+
+        return targets
     end
     losvd_target, losvd_sigma, projected_light_target, projected_light_sigma, counts_by_spatial = observed_targets(R_star_m, valid_vlos, v_star_mps, verr_star_mps, st.spatial_edges, st.velocity_edges; surface_brightness_profile=surface_brightness_profile, light_edges=st.light_edges, target_mode=losvd_target_mode, resolved_kde_grid=resolved_kde_grid, resolved_kde_width_bins=resolved_kde_width_bins, resolved_vmin_kms=resolved_vmin_kms, resolved_vmax_kms=resolved_vmax_kms, resolved_bootstraps=resolved_bootstraps, resolved_envelope_floor=resolved_envelope_floor)
     return losvd_target, losvd_sigma, projected_light_target, projected_light_sigma, counts_by_spatial, nothing
@@ -237,7 +247,10 @@ end
 include("OSPM_Physics_Spherical_Diagnostics.jl")
 
 function _build_family_launch_grid(Nbase_orbit::Int, shells::Vector{Float64}, Lfrac, third_launches::Vector{Float64}, pot, frc, force_geometry::Symbol; worker_limit::Int=Threads.nthreads(), worker_pool=nothing)
+    launch_start_ns = time_ns()
+    completed_shells = Threads.Atomic{Int}(0)
     Nshells = length(shells)
+    println("[ZVC GRID START] shells=", Nshells, " workers_requested=", worker_limit)
     nlfrac = length(Lfrac)
     nthird = length(third_launches)
     nlfrac >= 2 ||
@@ -349,6 +362,11 @@ function _build_family_launch_grid(Nbase_orbit::Int, shells::Vector{Float64}, Lf
                 launch_lz[c] = Lz_family
             end
         end
+        completed = Threads.atomic_add!(completed_shells, 1) + 1
+        if completed % 32 == 0 || completed == Nshells
+            elapsed = (time_ns() - launch_start_ns) / 1.0e9
+            println("[ZVC GRID PROGRESS] shells=", completed, "/", Nshells, " elapsed_s=", round(elapsed; digits=2))
+        end
         return nothing
     end
 
@@ -402,6 +420,7 @@ function _build_family_launch_grid(Nbase_orbit::Int, shells::Vector{Float64}, Lf
     all(isfinite, @view launch_lz[planned_indices]) ||
         error("Normalized family grid contains nonfinite launch angular momenta")
 
+    println("[ZVC GRID COMPLETE] shells=", Nshells, " elapsed_s=", round((time_ns() - launch_start_ns) / 1.0e9; digits=2))
     return (planned_indices=planned_indices, launch_r0=launch_r0, launch_theta0=launch_theta0, launch_energy=launch_energy, launch_lz=launch_lz)
 end
 
@@ -475,6 +494,15 @@ function _balanced_launch_order(planned_indices::Vector{Int}, shells::Vector{Flo
 end
 
 # editting the following 2 to work with Draco and not just segue1
+
+# Opt-in local audit: reserve extra shell slots without moving the interior grid.
+function _audit_outer_orbit_settings()
+    rmax_pc = parse(Float64, get(ENV, "OSPM_ORBIT_RMAX_PC", "0"))
+    extra = parse(Int, get(ENV, "OSPM_ORBIT_EXTRA_SHELLS", "0"))
+    isfinite(rmax_pc) && rmax_pc >= 0.0 && extra >= 0 || error("Invalid audit orbit-domain settings")
+    (rmax_pc > 0.0) == (extra > 0) || error("Set both audit orbit radius and extra shells, or neither")
+    return rmax_pc * pc, extra
+end
 
 function _build_orbit_shells(R_star_m::Vector{Float64}, light_edges::Vector{Float64}, spatial_edges::Vector{Float64}, max_shells::Int)
     max_shells > 0 || error("Orbit shell budget must be positive; got max_shells=$max_shells")
@@ -796,15 +824,26 @@ function _init_orbit_work(
         d3_radial_edges :
         light_edges
 
+    audit_rmax, audit_extra = _audit_outer_orbit_settings()
+    max_shells > audit_extra || error("Audit orbit budget must retain the interior shell grid")
     shells = _build_orbit_shells(
         R_star_m,
         shell_support_edges,
         spatial_edges,
-        max_shells,
+        max_shells - audit_extra,
     )
 
     isempty(shells) &&
         error("Orbit shell grid has no finite positive radii")
+
+    if audit_extra > 0
+        interior_rmax = shells[end]
+        audit_rmax > interior_rmax || error("Audit orbit radius must exceed the original shell maximum")
+        outer_shells = exp.(range(log(interior_rmax), log(audit_rmax); length=audit_extra + 1))
+        outer_shells[end] = audit_rmax
+        append!(shells, outer_shells[2:end])
+        println("[AUDIT ORBIT DOMAIN] interior_rmax_pc=", interior_rmax / pc, " extra_shells=", audit_extra, " final_rmax_pc=", shells[end] / pc, " total_shells=", length(shells))
+    end
 
     if tracer_mode === :density_3d
         shells[end] >= d3_radial_edges[end] ||
@@ -1380,12 +1419,211 @@ function _compact_orbit_matrices(st::OrbitWorkState, successful_columns::Vector{
     return st.A_losvd[:, successful_columns], st.A_light[:, successful_columns], st.A_kinematic[:, successful_columns]
 end
 
+
+# Opt-in audit: transformed E-Lz finite-cell measure.
+# Does not modify the production phase-volume calculation.
+function _audit_transformed_phase_cells(st::OrbitWorkState, phase_result, successful_columns::Vector{Int}, output_path::AbstractString)
+    radii = Float64.(st.shells)
+    fractions = Float64.(collect(st.Lfrac))
+
+    length(radii) >= 2 || error("Phase-cell audit requires multiple radial shells")
+    all(>(0.0), diff(radii)) || error("Radial shells must be strictly increasing")
+    all(>(0.0), diff(fractions)) || error("Lfrac must be strictly increasing")
+    0.0 <= first(fractions) < last(fractions) <= 1.0 || error("Invalid Lfrac domain")
+
+    # Construct radial boundaries in logarithmic radius.
+    log_r = log.(radii)
+    log_edges = Vector{Float64}(undef, length(radii) + 1)
+
+    for i in 2:length(radii)
+        log_edges[i] = 0.5 * (log_r[i - 1] + log_r[i])
+    end
+
+    log_edges[1] = log_r[1] - 0.5 * (log_r[2] - log_r[1])
+    log_edges[end] = log_r[end] + 0.5 * (log_r[end] - log_r[end - 1])
+
+    radial_edges = exp.(log_edges)
+
+    first(radial_edges) >= first(st.orbit_ctx.R_pos) || error("Audit cell extends below force domain")
+    last(radial_edges) <= last(st.orbit_ctx.R_pos) || error("Audit cell extends above force domain")
+
+    # Physical angular-momentum-fraction boundaries.
+    f_edges = Vector{Float64}(undef, length(fractions) + 1)
+    f_edges[1] = 0.0
+    f_edges[end] = 1.0
+
+    for i in 2:length(fractions)
+        f_edges[i] = 0.5 * (fractions[i - 1] + fractions[i])
+    end
+
+    function radial_measure(a::Float64, b::Float64, n::Int)
+        iseven(n) || error("Simpson integration requires even n")
+        h = (b - a) / n
+        total = 0.0
+
+        for j in 0:n
+            r = exp(a + j * h)
+            fr, _ = st.frc(r, pi / 2)
+            vc2 = -fr * r
+            isfinite(vc2) && vc2 > 0.0 || error("Invalid circular velocity in phase-cell audit")
+
+            integrand = r * vc2 * sqrt(vc2)
+            coefficient = j == 0 || j == n ? 1.0 : isodd(j) ? 4.0 : 2.0
+            total += coefficient * integrand
+        end
+
+        return h * total / 3.0
+    end
+
+    radial_integrals = zeros(Float64, length(radii))
+    max_quadrature_error = 0.0
+
+    for i in eachindex(radii)
+        coarse = radial_measure(log_edges[i], log_edges[i + 1], 128)
+        fine = radial_measure(log_edges[i], log_edges[i + 1], 256)
+        relative_error = abs(fine - coarse) / fine
+
+        max_quadrature_error = max(max_quadrature_error, relative_error)
+        radial_integrals[i] = fine
+    end
+
+    max_quadrature_error <= 1.0e-3 || error("Phase-cell quadrature did not converge")
+
+    primitive(f) = f - f^3 / 3.0
+    fraction_integrals = [primitive(f_edges[i + 1]) - primitive(f_edges[i]) for i in eachindex(fractions)]
+
+    ps = st.phase_volume_state
+    valid = phase_result.valid_base
+    raw_new = fill(NaN, length(valid))
+    cell_old = fill(NaN, length(valid))
+    cell_new = fill(NaN, length(valid))
+
+    for i in eachindex(valid)
+        valid[i] || continue
+
+        shell_id = ps.energy_index[i]
+        lfrac_id = ps.lz_index[i]
+
+        cell_old[i] = phase_result.dE[i] * phase_result.dLz[i]
+        cell_new[i] = radial_integrals[shell_id] * fraction_integrals[lfrac_id]
+
+        raw_new[i] = phase_result.delta_sos_area[i] * cell_new[i]
+
+        isfinite(raw_new[i]) && raw_new[i] > 0.0 || error("Invalid transformed phase volume")
+    end
+
+    normalized_new, _ = _phase_normalize(raw_new, valid, :geometric_mean)
+    wphase_new = _phase_repeat_pairs(1.0 ./ normalized_new)
+    wphase_old = phase_result.wphase_paired
+
+    mkpath(dirname(output_path))
+
+    open(output_path, "w") do io
+        println(io, "column,original_column,shell_id,lfrac_id,cell_old,cell_new,wphase_old,wphase_new")
+
+        for (j, column) in enumerate(successful_columns)
+            i = (column + 1) ÷ 2
+            println(io, join((j, column, ps.energy_index[i], ps.lz_index[i], cell_old[i], cell_new[i], wphase_old[column], wphase_new[column]), ","))
+        end
+    end
+
+    println("[PHASE CELL AUDIT] columns=", length(successful_columns), " quadrature_error=", max_quadrature_error, " output=", output_path)
+
+    return nothing
+end
+
 function _build_compact_wphase(st::OrbitWorkState, successful_columns::Vector{Int})
     phase_result = compute_phase_volumes(st.phase_volume_state; normalization=:geometric_mean, strict=true)
     wphase_use = compact_wphase(phase_result.wphase_paired, successful_columns, st.Norbit)
+
+    audit_output = get(ENV, "OSPM_AUDIT_PHASE_CELL_EXPORT", "")
+    if !isempty(audit_output)
+        _audit_transformed_phase_cells(st, phase_result, successful_columns, audit_output)
+    end
+
     length(wphase_use) == length(successful_columns) ||
         error("compacted OSPM wphase length does not match successful orbit columns")
     return wphase_use, phase_result.diagnostics, phase_result
+end
+
+function _accumulate_orbit_projection!(st::OrbitWorkState, r::Vector{Float64}, vr::Vector{Float64}, theta::Vector{Float64}, vtheta::Vector{Float64}, Lz0::Float64, Nhits::Int, nproj::Int, audit_nphi::Int, buffers::B, d3_constraints::D, observables::O) where {B,D,O}
+    (; s_arr, vlos_pro_buf, vlos_ret_buf, xsky_arr, ysky_arr, vlib_pro, spatial, col_light, col_kinematic, col_losvd_pro, col_losvd_ret, projection_hits, projection_v3d_sum, projection_v3d_sq_sum, projection_abs_vlos_pro_sum, projection_abs_vlos_ret_sum, projection_vlos_pro_sq_sum, projection_vlos_ret_sq_sum, projection_ratio_pro_sum, projection_ratio_ret_sum, projection_ratio_pro_lt_0p25, projection_ratio_ret_lt_0p25, projection_ratio_pro_lt_0p5, projection_ratio_ret_lt_0p5) = buffers
+
+    @inbounds for sample_id in 1:(Nhits * nproj)
+        k = (sample_id - 1) ÷ nproj + 1
+        ip = (sample_id - 1) % nproj
+        if ip == 0
+            il = st.tracer_constraint_mode === :density_3d ? d3_tracer_row(d3_constraints, f64(r[k]), f64(theta[k])) : _bin_index(st.light_edges, s_arr[k])
+            il > 0 && (col_light[il] += 1.0)
+        end
+
+        if st.losvd_target_mode === :mode0_observables
+            ir_obs, iv_obs = observables_projected_cell(observables, s_arr[k], ysky_arr[k])
+            ir_obs == 0 && continue
+            iv_obs == 0 && continue
+            spatial[ir_obs, iv_obs] += 1.0
+            # OSPM's raw v1lib source grid is the x>=0 half-plane. Fold x<0 samples back to that source grid and reverse their LOS velocity before the seeing convolution.
+            vlos_folded = xsky_arr[k] < 0.0 ? -vlos_pro_buf[k] : vlos_pro_buf[k]
+            jb_pro = _bin_index(st.velocity_edges, vlos_folded)
+            jb_pro > 0 && (vlib_pro[jb_pro, ir_obs, iv_obs] += 1.0)
+            continue
+        end
+
+        s_sample = s_arr[k]
+        vpro_sample = vlos_pro_buf[k]
+        vret_sample = vlos_ret_buf[k]
+        if audit_nphi > 0
+            # Average over azimuth and both equatorial reflections at fixed meridional phase.
+            reflected = ip >= audit_nphi
+            th_sample = reflected ? pi - f64(theta[k]) : f64(theta[k])
+            vt_sample = reflected ? -f64(vtheta[k]) : f64(vtheta[k])
+            phi_sample = 2.0 * pi * (mod(k * 0.6180339887498949, 1.0) + (ip % audit_nphi) / audit_nphi)
+            vphi_sample = f64(Lz0) / max(f64(r[k]) * _ssin(th_sample), 1.0e-30)
+            s_sample, vpro_sample = _project_axisym_sample(f64(r[k]), f64(vr[k]), vt_sample, vphi_sample, th_sample, phi_sample, st.sini, st.cosi)
+            vret_sample = -vpro_sample
+        end
+        ik = _bin_index(st.spatial_edges, s_sample)
+        ik == 0 && continue
+        col_kinematic[ik] += 1.0
+        if st.projection_diag_enabled
+            rk = f64(r[k])
+            thk = f64(theta[k])
+            sik = _ssin(thk)
+            vrk = f64(vr[k])
+            vtk = f64(vtheta[k])
+            vphik = f64(Lz0) / max(rk * sik, 1.0e-30)
+            v3d = sqrt(vrk * vrk + vtk * vtk + vphik * vphik)
+            abs_vlos_pro = abs(vpro_sample)
+            abs_vlos_ret = abs(vret_sample)
+            ratio_pro = v3d > 0.0 ? abs_vlos_pro / v3d : 0.0
+            ratio_ret = v3d > 0.0 ? abs_vlos_ret / v3d : 0.0
+            projection_hits[ik] += 1
+            projection_v3d_sum[ik] += v3d
+            projection_v3d_sq_sum[ik] += v3d * v3d
+            projection_abs_vlos_pro_sum[ik] += abs_vlos_pro
+            projection_abs_vlos_ret_sum[ik] += abs_vlos_ret
+            projection_vlos_pro_sq_sum[ik] += vpro_sample * vpro_sample
+            projection_vlos_ret_sq_sum[ik] += vret_sample * vret_sample
+            projection_ratio_pro_sum[ik] += ratio_pro
+            projection_ratio_ret_sum[ik] += ratio_ret
+            ratio_pro < 0.25 && (projection_ratio_pro_lt_0p25[ik] += 1)
+            ratio_ret < 0.25 && (projection_ratio_ret_lt_0p25[ik] += 1)
+            ratio_pro < 0.5 && (projection_ratio_pro_lt_0p5[ik] += 1)
+            ratio_ret < 0.5 && (projection_ratio_ret_lt_0p5[ik] += 1)
+        end
+        jb_pro = _bin_index(st.velocity_edges, vpro_sample)
+        if jb_pro > 0
+            row_pro = (ik - 1) * st.Nvbin + jb_pro
+            col_losvd_pro[row_pro] += 1.0
+        end
+        jb_ret = _bin_index(st.velocity_edges, vret_sample)
+        if jb_ret > 0
+            row_ret = (ik - 1) * st.Nvbin + jb_ret
+            col_losvd_ret[row_ret] += 1.0
+        end
+    end
+
+    return nothing
 end
 
 # This is the main worker function that runs in a thread to compute orbits and fill the A-matrix.
@@ -1417,12 +1655,19 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
     ysky_arr = st.losvd_target_mode === :mode0_observables ? Vector{Float64}(undef, st.nsteps) : Float64[]
     vlib_pro = st.losvd_target_mode === :mode0_observables ? zeros(Float64, st.observables.nvel, st.observables.nrlib, st.observables.nvlib) : zeros(Float64, 0, 0, 0)
     spatial = st.losvd_target_mode === :mode0_observables ? zeros(Float64, st.observables.nrlib, st.observables.nvlib) : zeros(Float64, 0, 0)
+    audit_nphi = parse(Int, get(ENV, "OSPM_ORBIT_PROJECTION_NPHI", "0"))
+    0 <= audit_nphi <= 64 || error("Invalid audit azimuth sample count")
+    audit_nphi == 0 || (st.losvd_target_mode === :resolved_stars && st.tracer_constraint_mode === :density_3d) || error("Audit projection requires resolved stars and D3 constraints")
+    nproj = audit_nphi == 0 ? 1 : 2 * audit_nphi
     energy_drift_tolerance = 1.0e-2
     dt_scales = (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125)
     continuation_step_safeties = (0.10, 0.075, 0.05, 0.025, 0.0125)
+    audit_sos_min = parse(Int, get(ENV, "OSPM_AUDIT_SOS_MIN", string(DEFAULT_PHASE_MIN_SOS_POINTS)))
+    audit_sos_min >= DEFAULT_PHASE_MIN_SOS_POINTS || error("Invalid audit SOS minimum")
+    sos_factor = cld(audit_sos_min, DEFAULT_PHASE_MIN_SOS_POINTS)
     sos_chunk_base_steps = 4_000
-    max_sos_base_steps = max(st.nsteps, 40_000)
-    max_plunging_sos_base_steps = max(st.nsteps, 120_000)
+    max_sos_base_steps = max(st.nsteps, 40_000 * sos_factor)
+    max_plunging_sos_base_steps = max(st.nsteps, 120_000 * sos_factor)
 
     function integrate_stably(ic_use, Lz_use, base_steps::Int; start_scale::Float64=1.0)
         last_result = nothing
@@ -1591,11 +1836,11 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
             collect_equatorial_sos(r, vr, theta; section_theta=DEFAULT_PHASE_SECTION_THETA, crossing_mode=:step, direction=:up, skip_first=true)
         end
         if !circular_boundary && !equatorial_planar && st.force_geometry === :axisymmetric_density_grid &&
-           length(sos_r) < DEFAULT_PHASE_MIN_SOS_POINTS
+           length(sos_r) < audit_sos_min
             base_steps_used = st.nsteps
             sos_base_step_limit = lfrac_id == 1 ? max_plunging_sos_base_steps : max_sos_base_steps
             extension_failure = nothing
-            while length(sos_r) < DEFAULT_PHASE_MIN_SOS_POINTS && base_steps_used < sos_base_step_limit
+            while length(sos_r) < audit_sos_min && base_steps_used < sos_base_step_limit
                 if time_ns() > st.t_deadline
                     st.failure_stage[c_claim] = :deadline_during_extended_integration
                     return nothing
@@ -1642,7 +1887,7 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
                 st.failure_stage[c_claim] = :invalid_circular_sos
                 continue
             end
-        elseif length(sos_r) < DEFAULT_PHASE_MIN_SOS_POINTS
+        elseif length(sos_r) < audit_sos_min
             st.failure_stage[c_claim] = :insufficient_sos
             continue
         end
@@ -1690,62 +1935,8 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
         fill!(projection_ratio_pro_lt_0p5, 0)
         fill!(projection_ratio_ret_lt_0p5, 0)
 
-        @inbounds for k in 1:Nhits
-            il = st.tracer_constraint_mode === :density_3d ? d3_tracer_row(st.d3_constraints, f64(r[k]), f64(theta[k])) : _bin_index(st.light_edges, s_arr[k])
-            il > 0 && (col_light[il] += 1.0)
-
-            if st.losvd_target_mode === :mode0_observables
-                ir_obs, iv_obs = observables_projected_cell(st.observables, s_arr[k], ysky_arr[k])
-                ir_obs == 0 && continue
-                iv_obs == 0 && continue
-                spatial[ir_obs, iv_obs] += 1.0
-                # OSPM's raw v1lib source grid is the x>=0 half-plane. Fold x<0 samples back to that source grid and reverse their LOS velocity before the seeing convolution.
-                vlos_folded = xsky_arr[k] < 0.0 ? -vlos_pro_buf[k] : vlos_pro_buf[k]
-                jb_pro = _bin_index(st.velocity_edges, vlos_folded)
-                jb_pro > 0 && (vlib_pro[jb_pro, ir_obs, iv_obs] += 1.0)
-                continue
-            end
-
-            ik = _bin_index(st.spatial_edges, s_arr[k])
-            ik == 0 && continue
-            col_kinematic[ik] += 1.0
-            if st.projection_diag_enabled
-                rk = f64(r[k])
-                thk = f64(theta[k])
-                sik = _ssin(thk)
-                vrk = f64(vr[k])
-                vtk = f64(vtheta[k])
-                vphik = f64(Lz0) / max(rk * sik, 1.0e-30)
-                v3d = sqrt(vrk * vrk + vtk * vtk + vphik * vphik)
-                abs_vlos_pro = abs(vlos_pro_buf[k])
-                abs_vlos_ret = abs(vlos_ret_buf[k])
-                ratio_pro = v3d > 0.0 ? abs_vlos_pro / v3d : 0.0
-                ratio_ret = v3d > 0.0 ? abs_vlos_ret / v3d : 0.0
-                projection_hits[ik] += 1
-                projection_v3d_sum[ik] += v3d
-                projection_v3d_sq_sum[ik] += v3d * v3d
-                projection_abs_vlos_pro_sum[ik] += abs_vlos_pro
-                projection_abs_vlos_ret_sum[ik] += abs_vlos_ret
-                projection_vlos_pro_sq_sum[ik] += vlos_pro_buf[k] * vlos_pro_buf[k]
-                projection_vlos_ret_sq_sum[ik] += vlos_ret_buf[k] * vlos_ret_buf[k]
-                projection_ratio_pro_sum[ik] += ratio_pro
-                projection_ratio_ret_sum[ik] += ratio_ret
-                ratio_pro < 0.25 && (projection_ratio_pro_lt_0p25[ik] += 1)
-                ratio_ret < 0.25 && (projection_ratio_ret_lt_0p25[ik] += 1)
-                ratio_pro < 0.5 && (projection_ratio_pro_lt_0p5[ik] += 1)
-                ratio_ret < 0.5 && (projection_ratio_ret_lt_0p5[ik] += 1)
-            end
-            jb_pro = _bin_index(st.velocity_edges, vlos_pro_buf[k])
-            if jb_pro > 0
-                row_pro = (ik - 1) * st.Nvbin + jb_pro
-                col_losvd_pro[row_pro] += 1.0
-            end
-            jb_ret = _bin_index(st.velocity_edges, vlos_ret_buf[k])
-            if jb_ret > 0
-                row_ret = (ik - 1) * st.Nvbin + jb_ret
-                col_losvd_ret[row_ret] += 1.0
-            end
-        end
+        projection_buffers = (s_arr=s_arr, vlos_pro_buf=vlos_pro_buf, vlos_ret_buf=vlos_ret_buf, xsky_arr=xsky_arr, ysky_arr=ysky_arr, vlib_pro=vlib_pro, spatial=spatial, col_light=col_light, col_kinematic=col_kinematic, col_losvd_pro=col_losvd_pro, col_losvd_ret=col_losvd_ret, projection_hits=projection_hits, projection_v3d_sum=projection_v3d_sum, projection_v3d_sq_sum=projection_v3d_sq_sum, projection_abs_vlos_pro_sum=projection_abs_vlos_pro_sum, projection_abs_vlos_ret_sum=projection_abs_vlos_ret_sum, projection_vlos_pro_sq_sum=projection_vlos_pro_sq_sum, projection_vlos_ret_sq_sum=projection_vlos_ret_sq_sum, projection_ratio_pro_sum=projection_ratio_pro_sum, projection_ratio_ret_sum=projection_ratio_ret_sum, projection_ratio_pro_lt_0p25=projection_ratio_pro_lt_0p25, projection_ratio_ret_lt_0p25=projection_ratio_ret_lt_0p25, projection_ratio_pro_lt_0p5=projection_ratio_pro_lt_0p5, projection_ratio_ret_lt_0p5=projection_ratio_ret_lt_0p5)
+        _accumulate_orbit_projection!(st, r, vr, theta, vtheta, f64(Lz0), Nhits, nproj, audit_nphi, projection_buffers, st.d3_constraints, st.observables)
 
         col_light ./= Nhits
         if st.losvd_target_mode === :mode0_observables
@@ -1762,9 +1953,9 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
                 end
             end
         else
-            col_kinematic ./= Nhits
-            col_losvd_pro ./= Nhits
-            col_losvd_ret ./= Nhits
+            col_kinematic ./= (Nhits * nproj)
+            col_losvd_pro ./= (Nhits * nproj)
+            col_losvd_ret ./= (Nhits * nproj)
         end
         pro_activity = sum(abs, col_losvd_pro) + sum(abs, col_light)
         ret_activity = sum(abs, col_losvd_ret) + sum(abs, col_light)
@@ -1896,7 +2087,8 @@ function build_A_matrix_hybrid(Norbit::Int, R_star_m::Vector{Float64}, has_vlos:
     observables = _resolve_observables(losvd_target_mode_sym; observables_csv=observables_csv)
     prewarm_stellar_force_cache(stellar_model_jl)
     light_edges_force = light_bin_edges === nothing ? resolve_spatial_edges(kinematic_bin_edges) : resolve_light_edges(light_bin_edges)
-    required_force_rmax_m = 1.5 * light_edges_force[end]
+    audit_rmax, _ = _audit_outer_orbit_settings()
+    required_force_rmax_m = max(1.5 * light_edges_force[end], 2.0 * audit_rmax)
     ctx = get_halo_context(rho_s, r_s, MBH, ML, halo_type; stellar_model=stellar_model_jl, required_rmax_m=required_force_rmax_m, halo_q_axis_ratio=halo_q_axis_ratio, halo_params=halo_params)
     sini = clamp01(f64(sini))
     Rmin = minimum(R_star_m)
@@ -1979,6 +2171,11 @@ function build_A_matrix_hybrid(Norbit::Int, R_star_m::Vector{Float64}, has_vlos:
                 "Nlight" => st.Nlight,
                 "Nshells" => st.Nshells,
                 "shell_max_pc" => st.shells[end] / pc,
+                "shell_radii_pc" => st.shells ./ pc,
+                "orbit_sos_points" => Int[st.sos_points[cld(j, 2)] for j in coverage.successful_columns],
+                "orbit_integration_points" => Int[st.integration_points[cld(j, 2)] for j in coverage.successful_columns],
+                "orbit_max_relative_energy_drift" => Float64[st.max_relative_energy_drift[cld(j, 2)] for j in coverage.successful_columns],
+                "orbit_reference_apocenter_pc" => Float64[st.rapo_list[cld(j, 2)] / pc for j in coverage.successful_columns],
                 "spatial_edges" => st.spatial_edges,
                 "losvd_aperture_ranges" => st.losvd_aperture_ranges,
                 "light_edges" => st.light_edges,
@@ -2097,7 +2294,8 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
     tracer_constraint_mode_sym = _normalize_tracer_constraint_mode(tracer_constraint_mode)
     prewarm_stellar_force_cache(stellar_model_jl)
     light_edges_force = light_bin_edges === nothing ? resolve_spatial_edges(kinematic_bin_edges) : resolve_light_edges(light_bin_edges)
-    required_force_rmax_m = 1.5 * light_edges_force[end]
+    audit_rmax, _ = _audit_outer_orbit_settings()
+    required_force_rmax_m = max(1.5 * light_edges_force[end], 2.0 * audit_rmax)
     batch_d3_constraints = nothing
     if tracer_constraint_mode_sym === :density_3d
         batch_d3_radial_edges = losvd_target_mode_sym === :mode0_observables ? copy(observables.radial_edges_m) : copy(light_edges_force)
@@ -2317,6 +2515,8 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
         end
     end
 
+    first_dispatch_seen = falses(nbatch)
+
     function _dispatch_orbit_workers!()
         free_capacity = total_worker_pool - worker_pool.leased[]
         if finishing_priority && free_capacity > 0
@@ -2349,15 +2549,32 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
             helper = candidate.lease_count > 0
             _try_acquire_worker!(worker_pool) || break
             Threads.atomic_add!(model_worker_leases[i], 1)
-            let model_index=i, work_state=ws, helper_worker=helper
-                Threads.@spawn begin
+            first_dispatch = !first_dispatch_seen[i]
+            first_dispatch_seen[i] = true
+
+            if first_dispatch
+                println("[ORBIT FIRST DISPATCH] i=", i, " leased=", worker_pool.leased[])
+            end
+
+            let model_index=i, work_state=ws, helper_worker=helper, first_worker=first_dispatch
+                orbit_task = Threads.@spawn begin
                     try
+                        if first_worker
+                            println("[ORBIT FIRST WORKER START] i=", model_index, " tid=", Threads.threadid())
+                        end
+
                         _run_orbit_worker!(work_state; scheduler_counters=scheduler_counters, helper=helper_worker, max_claims=4)
+
+                        if first_worker
+                            println("[ORBIT FIRST WORKER RETURN] i=", model_index)
+                        end
                     finally
                         Threads.atomic_add!(model_worker_leases[model_index], -1)
                         _release_worker!(worker_pool)
                     end
                 end
+
+                errormonitor(orbit_task)
             end
             dispatched += 1
             free_capacity -= 1
@@ -2552,8 +2769,8 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
                             if ws.d3_constraints === nothing
                                 println("[TRACER CONFIG DETAIL]", " projected_target_l1=", sum(abs.(light_target_fit .- projected_light_target)), " sigma_min=", minimum(light_sigma_fit), " sigma_max=", maximum(light_sigma_fit), " R_kin_max_pc=", maximum(last.(ws.losvd_aperture_ranges)) / pc)
                             else
-                                d3_radial_target = d3_radial_target(ws.d3_constraints)
-                                println("[TRACER CONFIG DETAIL]", " radial_target_l1_vs_projected=", sum(abs.(d3_radial_target .- projected_light_target)), " radial_bins=", ws.d3_constraints.nradial, " angular_bins=", ws.d3_constraints.nangular, " inner_theta_collapsed=true", " sigma_min=", minimum(light_sigma_fit), " sigma_max=", maximum(light_sigma_fit), " R_kin_max_pc=", maximum(last.(ws.losvd_aperture_ranges)) / pc)
+                                radial_target_d3 = d3_radial_target(ws.d3_constraints)
+                                println("[TRACER CONFIG DETAIL]", " radial_target_l1_vs_projected=", sum(abs.(radial_target_d3 .- projected_light_target)), " radial_bins=", ws.d3_constraints.nradial, " angular_bins=", ws.d3_constraints.nangular, " inner_theta_collapsed=true", " sigma_min=", minimum(light_sigma_fit), " sigma_max=", maximum(light_sigma_fit), " R_kin_max_pc=", maximum(last.(ws.losvd_aperture_ranges)) / pc)
                             end
                         end
                     end
@@ -2745,11 +2962,94 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
     end
 
     dispatcher_task = Threads.@spawn begin
+        last_report_ns = time_ns()
+        last_gc_stats = Base.gc_num()
+        alloc_profile_enabled = get(ENV, "OSPM_DIAG_ALLOC_PROFILE", "0") == "1"
+        alloc_profile_state = 0
+        dispatched_since_report = 0
+
         while scheduler_counters.stop_monitor[] == 0
-            _dispatch_orbit_workers!()
+            dispatched_since_report += _dispatch_orbit_workers!()
+
+            if time_ns() - last_report_ns >= UInt64(5_000_000_000)
+                elapsed_s = (time_ns() - last_report_ns) / 1.0e9
+                gc_now = Base.gc_num()
+                gc_delta = Base.GC_Diff(gc_now, last_gc_stats)
+                gc_s = gc_delta.total_time / 1.0e9
+                allocated_gib = gc_delta.allocd / 1024.0^3
+                println("[ORBIT MEMORY] elapsed_s=", round(elapsed_s; digits=3), " gc_s=", round(gc_s; digits=3), " gc_pct=", round(100.0 * gc_s / elapsed_s; digits=2), " allocated_gib=", round(allocated_gib; digits=3), " allocation_gib_s=", round(allocated_gib / elapsed_s; digits=3))
+                last_gc_stats = gc_now
+
+                snapshot = NamedTuple[]
+
+                lock(work_states_lock)
+                try
+                    for i in 1:nbatch
+                        ws = work_states[i]
+                        ws === nothing && continue
+                        ws.phase[] == 1 || continue
+
+                        push!(snapshot, (i=i, claimed=clamp(ws.next_orbit[] - 1, 0, length(ws.launch_order)), planned=length(ws.launch_order), active=ws.active_workers[], leases=model_worker_leases[i][]))
+                    end
+                finally
+                    unlock(work_states_lock)
+                end
+
+                println("[ORBIT SCHEDULER] leased=", worker_pool.leased[], "/", total_worker_pool, " dispatched=", dispatched_since_report, " initializing=", scheduler_counters.initializing_models[], " finishing_waiters=", scheduler_counters.finishing_waiters[])
+
+                for item in snapshot
+                    println("[ORBIT PROGRESS] i=", item.i, " claimed=", item.claimed, "/", item.planned, " active=", item.active, " leases=", item.leases)
+                end
+
+                if alloc_profile_enabled && alloc_profile_state == 0 && sum(item.claimed for item in snapshot; init=0) >= 500
+                    Profile.Allocs.clear()
+                    Profile.Allocs.start(; sample_rate=0.00001)
+                    alloc_profile_state = 1
+                    println("[ALLOC PROFILE] sampling started")
+                elseif alloc_profile_enabled && alloc_profile_state == 1
+                    Profile.Allocs.stop()
+                    alloc_profile_state = 2
+
+                    try
+                        results = Profile.Allocs.fetch()
+                        totals = Dict{String,Tuple{Int,Int}}()
+
+                        for alloc in results.allocs
+                            frames = String[]
+
+                            for frame in alloc.stacktrace
+                                file = string(frame.file)
+                                occursin("OSPM_Physics", file) || continue
+                                push!(frames, string(basename(file), ":", frame.line, " ", frame.func))
+                                length(frames) >= 3 && break
+                            end
+
+                            key = isempty(frames) ? "Outside OSPM physics" : join(frames, " <- ")
+                            bytes, count = get(totals, key, (0, 0))
+                            totals[key] = (bytes + Int(alloc.size), count + 1)
+                        end
+
+                        ranked = sort!(collect(totals); by=x -> x.second[1], rev=true)
+
+                        println("[ALLOC PROFILE] samples=", length(results.allocs))
+
+                        for (source, (bytes, count)) in Iterators.take(ranked, 20)
+                            println("[ALLOC HOTSPOT] sampled_bytes=", bytes, " samples=", count, " source=", source)
+                        end
+                    finally
+                        Profile.Allocs.clear()
+                    end
+                end
+
+                last_report_ns = time_ns()
+                dispatched_since_report = 0
+            end
+
             sleep(0.001)
         end
     end
+
+    errormonitor(dispatcher_task)
 
     owner_task_count = min(nbatch, hard_model_limit)
     owner_tasks = [Threads.@spawn _batch_worker!(t) for t in 1:owner_task_count]

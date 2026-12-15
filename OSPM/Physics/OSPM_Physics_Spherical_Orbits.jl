@@ -6,7 +6,7 @@
 # Weight solving and force construction are owned by their dedicated physics files.
 # ========================================================================================================================
 
-@inline function derivs(s::SVector{4,Float64}, Lz::Float64, frc, R)
+@inline function derivs(s::SVector{4,Float64}, Lz::Float64, frc::F, R::RT) where {F,RT}
     invalid = SVector(NaN, NaN, NaN, NaN)
     Rcyl, z, vR, vz = s
     length(R) >= 2 || return invalid
@@ -58,10 +58,10 @@ function _outer_zero_velocity_radius(; energy::Float64, lz::Float64, theta0::Flo
     end
 
     r_seed = rapo_max
-    budget_seed = radial_budget(r_seed)
-    isfinite(budget_seed) || return NaN, :reject_pot
-
     P_seed = pot(r_seed, theta0)
+    isfinite(P_seed) || return NaN, :reject_pot
+    budget_seed = 2.0 * (energy - P_seed) - (lz^2) / (r_seed^2 * ss^2)
+    isfinite(budget_seed) || return NaN, :reject_pot
     centrifugal_seed = (lz^2) / (r_seed^2 * ss^2)
     scale = max( abs(2.0 * energy), isfinite(P_seed) ? abs(2.0 * P_seed) : 0.0, abs(centrifugal_seed), abs(budget_seed), 1.0)
     budget_tol = 1.0e-12 * scale
@@ -157,11 +157,13 @@ function _family_zvc_launches(; energy::Float64, lz::Float64, rapo::Float64, pot
     theta_scan = collect(range(theta_floor, theta_equator; length=ncurve_use))
     radius_scan = fill(NaN, ncurve_use)
     valid_scan = falses(ncurve_use)
-    @inbounds for i in eachindex(theta_scan)
+    @inbounds for i in reverse(eachindex(theta_scan))
         radius, state = _outer_zero_velocity_radius(energy=energy, lz=lz, theta0=theta_scan[i], rapo_max=rapo, pot=pot)
         if state == :ok && isfinite(radius) && radius > 0.0
             radius_scan[i] = radius
             valid_scan[i] = true
+        else
+            break
         end
     end
     valid_scan[end] || return (state=:reject_equatorial_zvc, u=Float64[], r=Float64[], theta=Float64[], R=Float64[], z=Float64[], arc_length=NaN)
@@ -395,6 +397,10 @@ function launch_orbit_apocenter(; rapo::Float64, theta0::Float64, Lz_frac::Float
 end
 
 function integrate_orbit_rk4(; ic, xLz, orbit_ctx, nsteps=DEFAULT_NSTEPS, stop_rmin_factor=DEFAULT_STOP_RMIN_FACTOR, return_diag::Bool=false, pot=nothing, energy_check_every::Int=100, dt_scale::Float64=1.0, max_relative_energy_drift_allowed::Float64=Inf, energy_drift_boundary_allowance::Float64=5.0e-4, local_step_safety::Float64=0.10, max_substeps_per_step::Int=256, continuation_state=nothing, reference_energy=nothing)
+    return _integrate_orbit_rk4(orbit_ctx.frc, orbit_ctx.R_pos, pot; ic=ic, xLz=xLz, orbit_ctx=orbit_ctx, nsteps=nsteps, stop_rmin_factor=stop_rmin_factor, return_diag=return_diag, energy_check_every=energy_check_every, dt_scale=dt_scale, max_relative_energy_drift_allowed=max_relative_energy_drift_allowed, energy_drift_boundary_allowance=energy_drift_boundary_allowance, local_step_safety=local_step_safety, max_substeps_per_step=max_substeps_per_step, continuation_state=continuation_state, reference_energy=reference_energy)
+end
+
+function _integrate_orbit_rk4(frc::F, force_R::RT, pot::P; ic, xLz, orbit_ctx, nsteps=DEFAULT_NSTEPS, stop_rmin_factor=DEFAULT_STOP_RMIN_FACTOR, return_diag::Bool=false, energy_check_every::Int=100, dt_scale::Float64=1.0, max_relative_energy_drift_allowed::Float64=Inf, energy_drift_boundary_allowance::Float64=5.0e-4, local_step_safety::Float64=0.10, max_substeps_per_step::Int=256, continuation_state=nothing, reference_energy=nothing) where {F,RT,P}
     isfinite(dt_scale) && dt_scale > 0.0 || error("dt_scale must be finite and positive")
     !isnan(max_relative_energy_drift_allowed) && max_relative_energy_drift_allowed > 0.0 || error("max_relative_energy_drift_allowed must be positive or Inf")
     isfinite(energy_drift_boundary_allowance) && energy_drift_boundary_allowance >= 0.0 || error("energy_drift_boundary_allowance must be finite and nonnegative")
@@ -538,21 +544,21 @@ function integrate_orbit_rk4(; ic, xLz, orbit_ctx, nsteps=DEFAULT_NSTEPS, stop_r
         reason2 = state_exit_reason(state2)
         reason2 !== :ok && return s, reason2
 
-        k2 = derivs(state2, xLz, orbit_ctx.frc, orbit_ctx.R_pos)
+        k2 = derivs(state2, xLz, frc, force_R)
         !all(isfinite, k2) && return s, :invalid_k2
 
         state3 = s + 0.5 * h * k2
         reason3 = state_exit_reason(state3)
         reason3 !== :ok && return s, reason3
 
-        k3 = derivs(state3, xLz, orbit_ctx.frc, orbit_ctx.R_pos)
+        k3 = derivs(state3, xLz, frc, force_R)
         !all(isfinite, k3) && return s, :invalid_k3
 
         state4 = s + h * k3
         reason4 = state_exit_reason(state4)
         reason4 !== :ok && return s, reason4
 
-        k4 = derivs(state4, xLz, orbit_ctx.frc, orbit_ctx.R_pos)
+        k4 = derivs(state4, xLz, frc, force_R)
         !all(isfinite, k4) && return s, :invalid_k4
 
         next_state = s + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
@@ -650,7 +656,7 @@ function integrate_orbit_rk4(; ic, xLz, orbit_ctx, nsteps=DEFAULT_NSTEPS, stop_r
                     break
                 end
 
-                k1 = derivs(state, xLz, orbit_ctx.frc, orbit_ctx.R_pos)
+                k1 = derivs(state, xLz, frc, force_R)
 
                 if !all(isfinite, k1)
                     termination_reason = :invalid_k1

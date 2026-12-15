@@ -310,6 +310,48 @@ def load_config():
     if cfg["NORBIT"] % 2 != 0:
         raise ValueError("Karl paired-orbit path requires even NORBIT; " f"got {cfg['NORBIT']}")
     print("[CONFIG LOAD] GALAXY =", cfg["GALAXY"])
+    import os as _ospm_os
+
+    for key, default in (
+        ("ORBIT_RMAX_PC", 0.0),
+        ("ORBIT_EXTRA_SHELLS", 0),
+        ("ORBIT_PROJECTION_NPHI", 0),
+    ):
+        cfg.setdefault(key, default)
+        _ospm_os.environ["OSPM_" + key] = str(cfg[key])
+
+    cfg.setdefault("LOSVD_CIRCULAR_PHOTOMETRY", False)
+    photometry_q = 0.0
+
+    if cfg["LOSVD_CIRCULAR_PHOTOMETRY"]:
+        import csv
+        import math
+
+        if cfg["LOSVD_TARGET_MODE"] != "resolved_stars":
+            raise ValueError("Circular photometry requires resolved_stars")
+
+        if cfg["TRACER_CONSTRAINT_MODE"] != "density_3d":
+            raise ValueError("Circular photometry requires density_3d constraints")
+
+        with open(cfg["SURFACE_BRIGHTNESS_CSV"], newline="") as f:
+            rows = list(csv.DictReader(f))
+
+        if not rows:
+            raise ValueError("Empty surface brightness profile")
+
+        if any(row["radius_type"] != "elliptical_major_axis" for row in rows):
+            raise ValueError("Circular photometry requires elliptical major-axis input")
+
+        photometry_q = float(rows[0]["q_axis_ratio"])
+
+        if not 0.0 < photometry_q <= 1.0:
+            raise ValueError("Invalid projected photometric axis ratio")
+
+        if not all(math.isclose(float(row["q_axis_ratio"]), photometry_q, rel_tol=1e-10) for row in rows):
+            raise ValueError("Inconsistent photometric axis ratios")
+
+    _ospm_os.environ["OSPM_LOSVD_CIRCULAR_PHOTOMETRY_Q"] = str(photometry_q)
+
     print("[CONFIG LOAD] LOCAL_DEBUG =", cfg["LOCAL_DEBUG"])
     print("[CONFIG LOAD] HALO_TYPE =", cfg["HALO_TYPE"])
     print("[CONFIG LOAD] HALO_PARAMETERIZATION =", cfg["HALO_PARAMETERIZATION"])
