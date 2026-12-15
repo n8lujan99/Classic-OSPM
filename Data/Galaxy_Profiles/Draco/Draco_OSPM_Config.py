@@ -10,12 +10,13 @@ if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-INITIAL_THETA = [129.033756, 2311.794107, 1.011206e6, 0.1]
+INITIAL_THETA = [24.6823, 224.7535, 1.0e6, 4.0]
+
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
 
 MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
 MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "manual_runs" / f"draco_{MANUAL_RUN_ID}.csv"
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production2.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production3.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -34,11 +35,21 @@ CONFIG = {
     "PARAMETER_NAMES": ["v0", "r_c", "MBH", "ML"],
     "INITIAL_THETA": INITIAL_THETA,
     "THETA_BOUNDS": [
-        (0.0, 160.0),
-        (25.0, 3500.0),
+        (0.0, 39.34),
+        (25.0, 712.6),
         (0.0, 3e6),
         (0.1, 6.0),
     ],
+    # Literature-informed halo ceilings — Vitral et al. (2024)
+    # Relaxed density-slope bound for the Production3 sensitivity experiment.
+    "HALO_CONSTRAINTS": {
+        "enabled": True,
+        "mass_radius_pc": 900.0,
+        "mass_max_msun": 1.99e8,
+        "effective_slope_rmin_pc": 42.0,
+        "effective_slope_rmax_pc": 297.0,
+        "effective_slope_max": -0.19,
+    },
     "RA0_DEG": 260.0517,
     "DEC0_DEG": 57.9153,
     "DISTANCE_PC": 76000.0,
@@ -79,7 +90,7 @@ CONFIG = {
             "radius_units": "arcmin",
             "rin_col": "rin_arcmin",
             "rout_col": "rout_arcmin",
-            "rmid_col": "rm_arcmin",
+            "rmid_col": "rmid_arcmin",
             "sigma_col": "Sigma_table3_arcmin2",
             "sigma_err_col": "Sigma_table3_err_arcmin2",
         },
