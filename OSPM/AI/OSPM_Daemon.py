@@ -61,6 +61,7 @@ PHASE_VOLUME_DIAG_COLUMNS = ["phase_volume_valid", "phase_volume_convention", "p
     "raw_phase_volume_min", "raw_phase_volume_max", "raw_phase_volume_dynamic_range", "normalized_phase_volume_min", "normalized_phase_volume_max", "wphase_min", "wphase_max",
     "wphase_dynamic_range", "wphase_pair_max_relative_mismatch"]
 LOSVD_SCORE_DIAG_COLUMNS = ["losvd_fit_statistic", "losvd_conditioning"]
+MASS_CONSTRAINT_DIAG_COLUMNS = ["constraint_halo_mass_msun", "constraint_halo_effective_slope", "constraint_total_radius_pc", "constraint_total_dm_msun", "constraint_total_bh_msun", "constraint_total_stellar_msun", "constraint_total_mass_msun"]
 
 PIPELINE_TIMING_DIAG = os.environ.get("OSPM_DIAG_PIPELINE_TIMING", "0") == "1"
 
@@ -412,6 +413,168 @@ def _observable_config(config):
 # ========================================================================================================================
 # ========================================================================================================================
 
+# ========================================================================================================================
+# Cheap, config-driven proposal constraints. No orbit integration or synthetic chi2.
+# ========================================================================================================================
+
+class ProposalConstraints:
+    G_PC_KMS2_MSUN = 4.30091e-3
+
+    def __init__(self, config, stellar_model, halo_type, halo_parameterization):
+        self.halo = self._enabled_block(config, "HALO_CONSTRAINTS")
+        self.total = self._enabled_block(config, "ENCLOSED_MASS_CONSTRAINTS")
+        self.enabled = bool(self.halo or self.total)
+        self.halo_type = str(halo_type).strip().lower()
+        self.bounds = np.asarray(config["THETA_BOUNDS"], dtype=float)
+        self.lenc = 0.0
+        if not self.enabled:
+            return
+        if halo_parameterization != "v0_rc" or self.halo_type not in ("nonsingular_isothermal", "none"):
+            raise ValueError("Enabled proposal constraints currently require the nonsingular_isothermal v0_rc halo")
+        if list(config["PARAMETER_NAMES"]) != ["v0", "r_c", "MBH", "ML"] or self.bounds.shape != (4, 2):
+            raise ValueError("Proposal constraints require theta=[v0, r_c, MBH, ML]")
+        if not np.isfinite(self.bounds).all() or np.any(self.bounds[:, 0] > self.bounds[:, 1]):
+            raise ValueError("Invalid THETA_BOUNDS for proposal constraints")
+        self.halo_r = self._positive(self.halo, "mass_radius_pc") if self.halo.get("mass_max_msun") is not None else None
+        self.halo_max = self._mass_bound(self.halo, "mass_max_msun")
+        self.slope_max = self.halo.get("effective_slope_max")
+        if self.slope_max is not None:
+            self.slope_max = float(self.slope_max)
+            self.slope_rmin = self._positive(self.halo, "effective_slope_rmin_pc")
+            self.slope_rmax = self._positive(self.halo, "effective_slope_rmax_pc")
+            if not np.isfinite(self.slope_max) or self.slope_rmax <= self.slope_rmin:
+                raise ValueError("Invalid effective halo slope constraint")
+        self.total_min = self._mass_bound(self.total, "mass_min_msun")
+        self.total_max = self._mass_bound(self.total, "mass_max_msun")
+        if self.halo and self.halo_max is None and self.slope_max is None:
+            raise ValueError("Enabled HALO_CONSTRAINTS contains no supported limits")
+        if self.total:
+            if self.total_min is None and self.total_max is None:
+                raise ValueError("Enabled ENCLOSED_MASS_CONSTRAINTS contains no mass limits")
+            if self.total_min is not None and self.total_max is not None and self.total_min > self.total_max:
+                raise ValueError("Enclosed mass minimum exceeds maximum")
+            self.total_r = self._positive(self.total, "mass_radius_pc")
+            self.lenc = self._enclosed_light(stellar_model, self.total_r)
+            print(f"[MASS CONSTRAINT] r_pc={self.total_r:g} Lenc_Lsun={self.lenc:.9g} mass_min_msun={self.total_min} mass_max_msun={self.total_max}", flush=True)
+        if self.halo:
+            print(f"[HALO CONSTRAINT] mass_radius_pc={self.halo_r} mass_max_msun={self.halo_max} effective_slope_max={self.slope_max}", flush=True)
+
+    @staticmethod
+    def _enabled_block(config, name):
+        block = config.get(name)
+        if block is None:
+            return {}
+        if not isinstance(block, dict):
+            raise TypeError(f"{name} must be a dictionary")
+        return block if block.get("enabled", False) else {}
+
+    @staticmethod
+    def _positive(block, key):
+        value = float(block[key])
+        if not np.isfinite(value) or value <= 0.0:
+            raise ValueError(f"{key} must be finite and positive")
+        return value
+
+    @staticmethod
+    def _mass_bound(block, key):
+        value = block.get(key)
+        if value is None:
+            return None
+        value = float(value)
+        if not np.isfinite(value) or value < 0.0:
+            raise ValueError(f"{key} must be finite and nonnegative")
+        return value
+
+    @staticmethod
+    def _enclosed_light(model, radius):
+        if model["type"] == "plummer":
+            a = float(model["a_pc"])
+            ltot = float(model["Ltot"])
+            if not np.isfinite([a, ltot]).all() or a <= 0.0 or ltot <= 0.0:
+                raise ValueError("Invalid Plummer stellar model for enclosed mass")
+            return ltot * radius**3 / (radius**2 + a**2)**1.5
+        if model["type"] != "karl_light_grid" or model["geometry"] != "axisymmetric_density_grid":
+            raise ValueError("Enclosed mass currently supports Plummer or axisymmetric_density_grid stellar models")
+        cols = [model["R_cyl_col"], model["z_col"], model["luminosity_col"]]
+        grid = pd.read_csv(model["grid_csv"], usecols=cols)
+        R, z, luminosity = (grid[col].to_numpy(dtype=float) for col in cols)
+        if len(R) == 0 or not np.isfinite([R, z, luminosity]).all() or np.any(R < 0.0) or np.any(luminosity < 0.0):
+            raise ValueError("Invalid axisymmetric stellar force grid for enclosed mass")
+        grid_total = float(luminosity.sum())
+        ltot = float(model["Ltot"])
+        if not np.isfinite([grid_total, ltot]).all() or grid_total <= 0.0 or ltot <= 0.0:
+            raise ValueError("Invalid total luminosity in stellar force grid")
+        # Physical cell luminosities, not projected light or elliptical radius.
+        # Cell-center quadrature; do not silently rescale the force-grid weights.
+        lenc = float(luminosity[np.hypot(R, z) <= radius].sum())
+        print(f"[MASS LIGHT GRID] grid_Lsun={grid_total:.9g} configured_Ltot={ltot:.9g} enclosed_Lsun={lenc:.9g} method=cell_center", flush=True)
+        if not np.isclose(grid_total, ltot, rtol=0.01, atol=0.0):
+            print("[MASS LIGHT GRID WARNING] grid luminosity differs from configured Ltot by more than 1%; verify Julia force normalization", flush=True)
+        return lenc
+
+    @classmethod
+    def _dm_mass(cls, v0, rc, r):
+        return v0**2 * r**3 / (cls.G_PC_KMS2_MSUN * (rc**2 + r**2))
+
+    @staticmethod
+    def _effective_slope(rc, rmin, rmax):
+        # Match the existing Vitral mask: density-weighted logarithmic slope.
+        r = np.linspace(rmin, rmax, 1025)
+        x = (r / rc)**2
+        rho = (3.0 + x) / (1.0 + x)**2
+        slope = 2.0 * x / (3.0 + x) - 4.0 * x / (1.0 + x)
+        integrate = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        return float(integrate(slope * rho, r) / integrate(rho, r))
+
+    def check(self, theta, halo_type=None):
+        if not self.enabled:
+            return None, {}
+        t = np.asarray(theta, dtype=float)
+        if t.shape != (4,) or not np.isfinite(t).all() or np.any(t < self.bounds[:, 0]) or np.any(t > self.bounds[:, 1]):
+            return "theta_bounds", {}
+        v0, rc, mbh, ml = t
+        if v0 < 0.0 or rc <= 0.0 or mbh < 0.0 or ml < 0.0:
+            return "theta_physical", {}
+        halo_type = self.halo_type if halo_type is None else str(halo_type).strip().lower()
+        if halo_type not in ("none", "nonsingular_isothermal"):
+            raise ValueError(f"Unsupported halo type for enabled proposal constraints: {halo_type}")
+        has_halo = halo_type != "none" and v0 > 0.0
+        diag = {}
+        reasons = []
+        if self.halo_max is not None:
+            dm = self._dm_mass(v0, rc, self.halo_r) if has_halo else 0.0
+            diag["constraint_halo_mass_msun"] = dm
+            if not np.isfinite(dm) or dm > self.halo_max:
+                reasons.append("halo_mass_max")
+        if self.slope_max is not None and has_halo:
+            slope = self._effective_slope(rc, self.slope_rmin, self.slope_rmax)
+            diag["constraint_halo_effective_slope"] = slope
+            if not np.isfinite(slope) or slope > self.slope_max:
+                reasons.append("halo_slope_max")
+        if self.total:
+            dm = self._dm_mass(v0, rc, self.total_r) if has_halo else 0.0
+            stars = ml * self.lenc
+            total = dm + mbh + stars
+            diag.update(constraint_total_radius_pc=self.total_r, constraint_total_dm_msun=dm, constraint_total_bh_msun=mbh, constraint_total_stellar_msun=stars, constraint_total_mass_msun=total)
+            if not np.isfinite(total):
+                reasons.append("total_mass_nonfinite")
+            elif self.total_min is not None and total < self.total_min:
+                reasons.append("total_mass_min")
+            elif self.total_max is not None and total > self.total_max:
+                reasons.append("total_mass_max")
+        return ",".join(reasons) if reasons else None, diag
+
+    def history_mask(self, df, names):
+        if not self.enabled:
+            return np.ones(len(df), dtype=bool)
+        mask = []
+        for theta, status, halo_type in zip(df[names].to_numpy(dtype=float), df["status"], df.get("halo_type", pd.Series(None, index=df.index, dtype=object))):
+            if pd.isna(halo_type) or not str(halo_type).strip():
+                halo_type = "none" if str(status).split("_", 1)[-1].startswith("no_halo") else self.halo_type
+            reason, _ = self.check(theta, halo_type)
+            mask.append(reason is None)
+        return np.asarray(mask, dtype=bool)
+
 class IdentityScaler:
     def fit(self, X): return self
     def transform(self, X): return X
@@ -436,16 +599,18 @@ class Deck:
         required_columns = list(config["REQUIRE_COLUMNS"])
         self.config = config
         self.path = config["CSV_PATH"]
-        self.cols = list(dict.fromkeys(required_columns + PHASE_VOLUME_DIAG_COLUMNS + LOSVD_SCORE_DIAG_COLUMNS))
+        self.cols = list(dict.fromkeys(required_columns + PHASE_VOLUME_DIAG_COLUMNS + LOSVD_SCORE_DIAG_COLUMNS + (MASS_CONSTRAINT_DIAG_COLUMNS if any(isinstance(config.get(key), dict) and config[key].get("enabled", False) for key in ("HALO_CONSTRAINTS", "ENCLOSED_MASS_CONSTRAINTS")) else [])))
         self.params, self.flush = config["PARAMETER_NAMES"], int(config.get("CSV_FLUSH_INTERVAL", 10))
         self._dirty = 0; self._buf = []; self._pbuf = []; self._sbuf = []
+        self.constraints = None
+        self._search_mask = None
         self._load()
     def _load(self):
         d = os.path.dirname(self.path)
         if d: os.makedirs(d, exist_ok=True)
         if os.path.exists(self.path):
             df = pd.read_csv(self.path)
-            for column in LOSVD_SCORE_DIAG_COLUMNS:
+            for column in LOSVD_SCORE_DIAG_COLUMNS + [c for c in MASS_CONSTRAINT_DIAG_COLUMNS if c in self.cols]:
                 if column not in df.columns:
                     df[column] = np.nan
         else:
@@ -458,9 +623,20 @@ class Deck:
         print(f"[DECK] loaded rows={len(self.df)} path={self.path}", flush=True)
         self._params_arr = self.df[self.params].values.astype(float)
         self._status_arr = self.df["status"].values.astype(str)
+    @property
+    def search_df(self):
+        return self.df if self._search_mask is None else self.df.loc[self._search_mask]
+    def set_constraints(self, constraints):
+        self.constraints = constraints
+        self._search_mask = constraints.history_mask(self.df, self.params) if constraints.enabled else None
+        if constraints.enabled:
+            print(f"[CONSTRAINT HISTORY] total={len(self.df)} admissible={len(self.search_df)} excluded={len(self.df) - len(self.search_df)} full_pass={len(real_pass_rows(self.search_df))}", flush=True)
     def _flush_buf(self):
         if not self._buf: return
-        self.df = pd.concat([self.df, pd.DataFrame(self._buf, columns=self.cols)], ignore_index=True)
+        new_rows = pd.DataFrame(self._buf, columns=self.cols)
+        if self._search_mask is not None:
+            self._search_mask = np.concatenate([self._search_mask, self.constraints.history_mask(new_rows, self.params)])
+        self.df = pd.concat([self.df, new_rows], ignore_index=True)
         self._params_arr = self.df[self.params].values.astype(float)
         self._status_arr = self.df["status"].values.astype(str)
         self._buf.clear(); self._pbuf.clear(); self._sbuf.clear()
@@ -502,7 +678,7 @@ class Fixer:
         self.strong = False
 
     def unlock(self, deck, runner):
-        npass = len(real_pass_rows(deck.df))
+        npass = len(real_pass_rows(deck.search_df))
         if not self.model_started and npass >= self.model_start:
             runner.enable_model()
             self.model_started = True
@@ -547,7 +723,7 @@ class ConvergenceDetector:
             return False
         if runs % self.every != 0:
             return False
-        good = real_pass_rows(deck.df)
+        good = real_pass_rows(deck.search_df)
         if len(good) < self.n_min:
             self.cnt = 0
             return False
@@ -652,18 +828,18 @@ class Runner:
         return np.asarray([self._unit_search(row) for row in A[finite]], dtype=float)
 
     def _base(self, deck):
-        good = real_pass_rows(deck.df)
+        good = real_pass_rows(deck.search_df)
         if len(good) >= 10:
             if np.random.rand() < 0.15:
                 return good[self.cols].sample(1).values[0]
             return good.nsmallest(min(len(good), 500), "chi2")[self.cols].sample(1).values[0]
-        candidates = deck.df[self.cols].dropna()
+        candidates = deck.search_df[self.cols].dropna()
         if len(candidates):
             return candidates.sample(1).values[0]
         return random_theta(self.bounds, self.cols, mbh_floor=self.mbh_floor, mbh_zero_fraction=float(self.cfg.get("MBH_ZERO_FRACTION", 0.10)))
 
     def detect_basin(self, deck):
-        good = real_pass_rows(deck.df)
+        good = real_pass_rows(deck.search_df)
         min_pass = int(self.cfg.get("BASIN_MIN_PASS", self.cfg.get("AI_STRONG_AFTER", 150)))
         if len(good) < min_pass:
             return False
@@ -680,7 +856,7 @@ class Runner:
             return 0.20
         if not self.fill_mode:
             return float(self.cfg.get("AI_GLOBAL_STEP_SCALE", 0.20))
-        good = real_pass_rows(deck.df)
+        good = real_pass_rows(deck.search_df)
         if len(good) == 0:
             return 0.05
         top = good.nsmallest(min(len(good), 200), "chi2")
@@ -696,22 +872,24 @@ class Runner:
         mbh_zero_fraction = float(self.cfg.get("MBH_ZERO_FRACTION", 0.10))
         distance_floor = self.fill_min_d if self.fill_mode else self.min_d
         max_attempts = int(self.cfg.get("PROPOSAL_MAX_ATTEMPTS", max(2000, 500 * target)))
-        status = deck.df["status"].astype(str) if "status" in deck.df.columns else pd.Series([], dtype=str)
-        full_rows = deck.df[status.str.endswith("_full")] if len(status) else deck.df.iloc[0:0]
+        active = deck.search_df
+        status = active["status"].astype(str) if "status" in active.columns else pd.Series([], dtype=str)
+        full_rows = active[status.str.endswith("_full")] if len(status) else active.iloc[0:0]
         deck_unit = self._unit_search_matrix(full_rows[self.cols].values) if len(full_rows) else np.empty((0, self.dim), dtype=float)
         attempts = 0
+        rejected = {}
 
         while len(out) < target:
             attempts += 1
             if attempts > max_attempts:
-                raise RuntimeError(f"Unable to generate {target} distinct proposals after {max_attempts} attempts; accepted={len(out)} distance_floor={distance_floor:g}")
+                raise RuntimeError(f"Unable to generate {target} distinct proposals after {max_attempts} attempts; accepted={len(out)} distance_floor={distance_floor:g} constraint_rejections={rejected}")
 
             explore_fraction = self.explore_frac if self.strong_ai else self.early_explore_frac
             use_ai = self.ai and not (explore_fraction > 0.0 and np.random.rand() < explore_fraction)
 
             if use_ai:
                 if self.fill_mode:
-                    good = real_pass_rows(deck.df)
+                    good = real_pass_rows(deck.search_df)
                     base = good.nsmallest(min(len(good), 100), "chi2")[self.cols].sample(1).values[0]
                 else:
                     base = self._base(deck)
@@ -721,6 +899,12 @@ class Runner:
                 theta = self._theta_from_unit(base_unit + scale * action)
             else:
                 theta = random_theta(self.bounds, self.cols, mbh_floor=self.mbh_floor, mbh_zero_fraction=mbh_zero_fraction)
+
+            if deck.constraints is not None:
+                reason, _ = deck.constraints.check(theta)
+                if reason is not None:
+                    rejected[reason] = rejected.get(reason, 0) + 1
+                    continue
 
             if deck.is_forbidden(theta):
                 continue
@@ -737,6 +921,8 @@ class Runner:
             self.step += 1
             out.append((theta, self.step))
 
+        if deck.constraints is not None and deck.constraints.enabled:
+            print(f"[PROPOSAL CONSTRAINTS] attempts={attempts} accepted={len(out)} rejected={rejected}", flush=True)
         return out
 
     def _training_sample(self, df):
@@ -772,8 +958,8 @@ class Runner:
         optimizer.step()
 
     def _matched_delta_training(self, deck, family):
-        full = family_pass_rows(deck.df, "full")
-        alt = family_pass_rows(deck.df, family)
+        full = family_pass_rows(deck.search_df, "full")
+        alt = family_pass_rows(deck.search_df, family)
         if len(full) == 0 or len(alt) == 0:
             return np.empty((0, self.dim), dtype=float), np.empty(0, dtype=float)
         full = full.copy()
@@ -807,7 +993,7 @@ class Runner:
         if not self.model_ready:
             return
 
-        df = real_pass_rows(deck.df)
+        df = real_pass_rows(deck.search_df)
         df = df[np.isfinite(pd.to_numeric(df["reward"], errors="coerce")) & np.isfinite(pd.to_numeric(df["chi2"], errors="coerce"))]
         self.good_full_count = len(df)
         if len(df) < self.min_train_points:
@@ -869,8 +1055,6 @@ def run_daemon(config, physics_engine):
     flat = FlatDetector(config.get("FLAT_WINDOW", 200), config.get("FLAT_THRESHOLD", 1e-6), config.get("FLAT_PATIENCE", 3))
     converge = ConvergenceDetector(config, config["THETA_BOUNDS"], config["PARAMETER_NAMES"])
     proposal_count, eval_count, full_count = 0, 0, 0
-    existing_full = real_pass_rows(deck.df)
-    best = float(existing_full["chi2"].min()) if len(existing_full) else np.inf
     existing_pid = pd.to_numeric(deck.df.get("proposal_id", pd.Series(dtype=float)), errors="coerce")
     if np.isfinite(existing_pid).any():
         runner.step = int(np.nanmax(existing_pid))
@@ -978,6 +1162,16 @@ def run_daemon(config, physics_engine):
             "does not share the potential used for orbit launch energy; set "
             "HALO_Q_AXIS_RATIO=1.0"
         )
+    constraints = ProposalConstraints(config, stellar_model, base_halo_type, halo_parameterization)
+    if constraints.enabled and halo_params:
+        raise ValueError("Enabled proposal constraints require the standard theta-driven halo without HALO_PARAMS overrides")
+    deck.set_constraints(constraints)
+    existing_full = real_pass_rows(deck.search_df)
+    best = float(existing_full["chi2"].min()) if len(existing_full) else np.inf
+    if fixed_theta is not None and constraints.enabled:
+        reason, diag = constraints.check(fixed_theta)
+        print(f"[FIXED THETA CONSTRAINT] theta={fixed_theta} reason={reason or 'pass'} {diag}", flush=True)
+
     R_star_m = getattr(physics_engine, "__R_star_m__", getattr(obs, "R_star_m", None))
     valid_vlos = getattr(physics_engine, "__valid_vlos__", getattr(obs, "valid_vlos", None))
     v_star_mps = getattr(physics_engine, "__v_star_mps__", getattr(obs, "v_star_mps", None))
@@ -1172,7 +1366,7 @@ def run_daemon(config, physics_engine):
         raise ValueError(f"Unknown restricted family {family!r}")
 
     def _family_region_sparse(theta, family):
-        rows = family_pass_rows(deck.df, family)
+        rows = family_pass_rows(deck.search_df, family)
         if len(rows) == 0:
             return True
         dims = _family_dims(family)
@@ -1242,8 +1436,20 @@ def run_daemon(config, physics_engine):
         records = []
         stop = False
         grouped_props = defaultdict(list)
+        rejected = []
         for theta, pid, label, halo_type_variant in props:
+            reason, diag = constraints.check(theta, halo_type_variant)
+            if reason is not None:
+                print(f"[CONSTRAINT REJECT] proposal={pid} variant={label} theta={theta} reason={reason} {diag}", flush=True)
+                rejected.append((label, reason))
+                if fixed_theta is None and label == "full":
+                    raise RuntimeError(f"Full proposal failed final constraint gate: {reason}")
+                continue
+            if constraints.enabled and fixed_theta is not None:
+                print(f"[CONSTRAINT PASS] proposal={pid} variant={label} {diag}", flush=True)
             grouped_props[str(halo_type_variant).strip().lower()].append((theta, pid, label, halo_type_variant))
+        if fixed_theta is not None and rejected and not grouped_props:
+            raise ValueError(f"All fixed-theta variants rejected by proposal constraints: {rejected}")
         for halo_type_chunk, props_for_halo in grouped_props.items():
             thetas = [theta for theta, pid, label, halo_type_variant in props_for_halo]
             for i in range(0, len(thetas), CHUNK):
@@ -1508,6 +1714,8 @@ kinematic_bin_edges=_kin_bins_jl
                             wphase_dynamic_range=float(wphase_dynamic_range_vec[j]),
                             wphase_pair_max_relative_mismatch=float(wphase_pair_max_relative_mismatch_vec[j]),
                         )
+                        _, constraint_diag = constraints.check(theta, halo_type_variant)
+                        diag.update(constraint_diag)
                         stop_now, record = _record(theta, pid, label, status, chi2, diag=diag)
                         records.append(record)
                         if stop_now:

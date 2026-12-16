@@ -10,14 +10,13 @@ if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-INITIAL_THETA = [24.6823, 224.7535, 1.0e6, 4.0]
+INITIAL_THETA = [36.372380, 689.414928, 2.580290e5, 1.948777]
+
 
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
-
 MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
 MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "manual_runs" / f"draco_{MANUAL_RUN_ID}.csv"
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production3.csv"
-
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production4.csv"
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
 LOSVD_SELECTION_VMAX_HELIO_KMS = -250.0
@@ -34,10 +33,11 @@ CONFIG = {
     "HALO_PARAMETERIZATION": "v0_rc",
     "PARAMETER_NAMES": ["v0", "r_c", "MBH", "ML"],
     "INITIAL_THETA": INITIAL_THETA,
+
     "THETA_BOUNDS": [
         (0.0, 39.34),
         (25.0, 712.6),
-        (0.0, 3e6),
+        (0.0, 4e6),
         (0.1, 6.0),
     ],
     # Literature-informed halo ceilings — Vitral et al. (2024)
@@ -50,6 +50,15 @@ CONFIG = {
         "effective_slope_rmax_pc": 297.0,
         "effective_slope_max": -0.19,
     },
+    # Total enclosed dynamical mass — Vitral et al. (2024)
+    # Includes dark matter, central black hole, and stellar mass.
+    "ENCLOSED_MASS_CONSTRAINTS": {
+        "enabled": True,
+        "mass_radius_pc": 900.0,
+        "mass_min_msun": 9.42e7,
+        "mass_max_msun": 1.95e8,
+    },
+
     "RA0_DEG": 260.0517,
     "DEC0_DEG": 57.9153,
     "DISTANCE_PC": 76000.0,

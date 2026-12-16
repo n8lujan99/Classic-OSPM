@@ -1,24 +1,28 @@
+# ========================================================================================================================
 # OSPM_Config_Center — Segue1
 # Galaxy-specific configuration only.
 # Shared solver, orbit-library, AI, deck, and runtime defaults come from OSPM/load_config.py.
-
+# ========================================================================================================================
 from pathlib import Path
-LOCAL_DEBUG = False
+LOCAL_DEBUG = True
+RUN_MODE = "ai"
 PROFILE_ROOT = Path(__file__).resolve().parent
 if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
-
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Segue1_karl_observables.csv"
-
 # ========================================================================================================================
-#INITIAL_THETA = [13.32, 27.65, 370858.67, 1.43] # Default Gives chi2=9.976469371664706
-INITIAL_THETA = [13.32, 27.65, 1e6, 1.43]
-#INITIAL_THETA = [18.68078541842375, 304.0490742108145, 3932645.9209644324, 3.093423297240227] # now fails as it should
-#INITIAL_THETA = [13.320825619743976, 27.64513174995341, 1000000.0, 1.433594982833482]
-#INITIAL_THETA = [20, 1, 2.5e5, 0.2]
+
+
+#INITIAL_THETA = [13.320825619743976, 27.64513174995341, 2.0e5, 1.433594982833482]
+#INITIAL_THETA = [13.320825619743976, 27.64513174995341, 3.0e5, 1.433594982833482]
+INITIAL_THETA = [13.320825619743976, 27.64513174995341, 6.0e5, 1.433594982833482]
+
+
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
+MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
+MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "manual_runs" / f"segue1_{MANUAL_RUN_ID}.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "segue1_chi2_production1.csv"
 # ========================================================================================================================
-
 LOSVD_VMIN_KMS = -42.0
 LOSVD_VMAX_KMS = 47.0
 LOSVD_NVBIN = 21
@@ -30,6 +34,7 @@ VELOCITY_EDGES_MPS = [
 CONFIG = {
     "LOCAL_DEBUG": LOCAL_DEBUG,
     "FIXED_THETA": FIXED_THETA,
+    "RUN_MODE": RUN_MODE,
 
     "HALO_TYPE": "nonsingular_isothermal",
     "HALO_PARAMETERIZATION": "v0_rc",
@@ -110,6 +115,7 @@ CONFIG = {
 
     "SURFACE_BRIGHTNESS_CSV": str(PROFILE_ROOT / "Segue1_surface_brightness.csv"),
     "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Segue1_losvd_bins.csv"),
+    "DATA_CSV": str(PROFILE_ROOT / "Segue1_stars.csv"),
 
     # Active resolved-star LOSVD representation.
     "LOSVD_TARGET_MODE": "resolved_stars",
@@ -162,11 +168,14 @@ CONFIG = {
         ],
     },
 
+    # Numerical controls matched to Draco for comparison.
+    "NORBIT": 11776,
+    "MAXITER": 4000,
+
     "MAX_DISTANCE": 2e3,
     "MBH_LOG_FLOOR": 1.0e3,
     "MBH_ZERO_FRACTION": 0.10,
-    "DATA_CSV": str(PROFILE_ROOT / "Segue1_stars.csv"),
 
-    # Keep Patch 2 integration output isolated from all legacy chi-square decks.
-    "CSV_PATH": str(PROFILE_ROOT / "default" / "segue1_chi2_production1.csv"),
+    "EVAL_VARIANTS": ["full"],
+    "CSV_PATH": str(MANUAL_CSV_PATH if LOCAL_DEBUG else PRODUCTION_CSV_PATH),
 }
