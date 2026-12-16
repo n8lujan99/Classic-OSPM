@@ -10,13 +10,16 @@ if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-INITIAL_THETA = [36.372380, 689.414928, 2.580290e5, 1.948777]
-
+INITIAL_THETA = [36.37237976250118, 689.4149277765479, 258028.98984623005, 1.9487773280487213]
 
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
 MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
-MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "manual_runs" / f"draco_{MANUAL_RUN_ID}.csv"
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production4.csv"
+
+MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"draco_{MANUAL_RUN_ID}.csv"
+
+# CHANGE FOR NEW RUNS
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production5.csv"
+
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
 LOSVD_SELECTION_VMAX_HELIO_KMS = -250.0
@@ -119,7 +122,9 @@ CONFIG = {
     "DEC_COL": "dec",
     "VLOS_COL": "vlos",
     "SURFACE_BRIGHTNESS_CSV": str(PROFILE_ROOT / "Draco_surface_brightness.csv"),
-    "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Draco_losvd_bins.csv"),
+
+    "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Draco_losvd_bins_geometric.csv"),
+
     "DATA_CSV": str(PROFILE_ROOT / "Draco_stars.csv"),
     "LOSVD_TARGET_MODE": "resolved_stars",
     "LOSVD_FIT_STATISTIC": "legacy_chi2",
@@ -161,7 +166,7 @@ CONFIG = {
     "POTENTIAL_EXTENT": 10.0,
     "MBH_LOG_FLOOR": 1.0e3,
     "MBH_ZERO_FRACTION": 0.10,
-    "MAX_RUNS": 120,
+    "MAX_RUNS": 1000,
     "BATCH_SIZE": 10,
     "MIN_BATCH_SIZE": 10,
     "MAX_BATCH_SIZE": 10,

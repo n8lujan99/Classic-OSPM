@@ -5,14 +5,16 @@
 # This path intentionally bypasses the AI proposal system.
 # The model suite is defined directly in this file for now.
 #
-# Current experiment:
-#   v0  = 23 km/s
-#   r_c = 100 kpc = 100000 pc
-#   MBH = 0 -> 1e5 Msun, 50 points
-#   M/L = 0.1 -> 5.0, 50 points
+# Current experiment: Draco BH basin 1.
+#   v0 / r_c = 0.035 -> 0.055 km/s/pc, 5 points
+#   r_c      = 500 -> 3500 pc, 8 points
+#   MBH      = 0 -> 4e5 Msun, 10 points
+#   M/L      = 0.1 -> 6.0, 5 points
+#   v0      <= 160 km/s
 #
 # Total:
-#   50 x 50 = 2500 models
+#   1850 grid models + 1 production2 reference model = 1851 models.
+#   Separate output from the live RoV production2 daemon.
 #
 # Parallelism remains inside the existing Julia batch scheduler.
 
@@ -29,18 +31,16 @@ from OSPM.Physics import OSPM_Physics as P
 # DETERMINISTIC SUITE DEFINITION
 # =============================================================================
 
-FIXED_V0_KMS = 23.0
-FIXED_RC_PC = 100000.0
+HALO_RATIO_VALUES = [0.035, 0.040, 0.045, 0.050, 0.055]
+RC_VALUES = [500, 750, 1000, 1500, 2000, 2500, 3000, 3500]
+MBH_VALUES = [0.0, 1.0e4, 2.5e4, 5.0e4, 7.5e4, 1.0e5, 1.5e5, 2.0e5, 3.0e5, 4.0e5]
+ML_VALUES = [0.1, 2.0, 4.0, 5.0, 6.0]
+V0_MAX = 160.0
 
-MBH_MIN = 0.0
-MBH_MAX = 1.0e5
-MBH_STEPS = 50
+# Production2 best halo-only model, at the precision reported by the plot.
+REFERENCE_THETA = (128.614487, 2841.99179, 0.0, 3.88982)
 
-ML_MIN = 0.1
-ML_MAX = 5.0
-ML_STEPS = 50
-
-OUTPUT_CSV_NAME = "draco_karl_deterministic_v0_23_rc_100kpc_bh_ml_50x50.csv"
+OUTPUT_CSV_NAME = "draco_deterministic_bh_basin_1.csv"
 
 
 # =============================================================================
@@ -175,29 +175,43 @@ def _output_path(config):
 
 
 # =============================================================================
-# KARL 50 x 50 MODEL GRID
+# DRACO BH BASIN MODEL GRID
 # =============================================================================
 
 def generate_theta_set():
-    mbh_values = np.linspace(MBH_MIN, MBH_MAX, MBH_STEPS, dtype=float)
-    ml_values = np.linspace(ML_MIN, ML_MAX, ML_STEPS, dtype=float)
-
     models = []
     model_id = 1
 
-    for MBH in mbh_values:
-        for ML in ml_values:
-            models.append({
-                "model_id": model_id,
-                "v0": FIXED_V0_KMS,
-                "r_c": FIXED_RC_PC,
-                "MBH": float(MBH),
-                "ML": float(ML),
-            })
+    halo_pairs = [
+        (float(ratio * rc), float(rc))
+        for ratio in HALO_RATIO_VALUES
+        for rc in RC_VALUES
+        if ratio * rc <= V0_MAX
+    ]
 
-            model_id += 1
+    for v0, rc in halo_pairs:
+        for MBH in MBH_VALUES:
+            for ML in ML_VALUES:
+                models.append({
+                    "model_id": model_id,
+                    "v0": v0,
+                    "r_c": rc,
+                    "MBH": float(MBH),
+                    "ML": float(ML),
+                })
 
-    expected = MBH_STEPS * ML_STEPS
+                model_id += 1
+
+    v0, rc, MBH, ML = REFERENCE_THETA
+    models.append({
+        "model_id": model_id,
+        "v0": float(v0),
+        "r_c": float(rc),
+        "MBH": float(MBH),
+        "ML": float(ML),
+    })
+
+    expected = len(halo_pairs) * len(MBH_VALUES) * len(ML_VALUES) + 1
 
     if len(models) != expected:
         raise RuntimeError(
@@ -208,17 +222,19 @@ def generate_theta_set():
     print(
         "[DETERMINISTIC GRID]"
         f" models={len(models)}"
-        f" v0={FIXED_V0_KMS} km/s"
-        f" r_c={FIXED_RC_PC} pc"
-        f" MBH=[{MBH_MIN}, {MBH_MAX}] steps={MBH_STEPS}"
-        f" ML=[{ML_MIN}, {ML_MAX}] steps={ML_STEPS}",
+        f" halo_pairs={len(halo_pairs)}"
+        f" v0_max={V0_MAX} km/s"
+        f" halo_only={sum(model['MBH'] == 0.0 for model in models)}",
         flush=True,
     )
 
     print(
         "[DETERMINISTIC GRID]"
-        f" MBH_step={(MBH_MAX - MBH_MIN) / (MBH_STEPS - 1):.12g}"
-        f" ML_step={(ML_MAX - ML_MIN) / (ML_STEPS - 1):.12g}",
+        f" v0/r_c={HALO_RATIO_VALUES} km/s/pc"
+        f" r_c={RC_VALUES} pc"
+        f" MBH={MBH_VALUES} Msun"
+        f" ML={ML_VALUES}"
+        f" reference_model_id={model_id}",
         flush=True,
     )
 
@@ -229,7 +245,7 @@ def generate_theta_set():
 # RESTART / OUTPUT
 # =============================================================================
 
-def _completed_model_ids(output_path):
+def _completed_model_ids(output_path, models):
     if not os.path.exists(output_path):
         return set()
 
@@ -238,15 +254,43 @@ def _completed_model_ids(output_path):
     except pd.errors.EmptyDataError:
         return set()
 
-    if "model_id" not in df.columns:
+    theta_names = ["v0", "r_c", "MBH", "ML"]
+    required = ["model_id"] + theta_names
+
+    if any(name not in df.columns for name in required):
         raise RuntimeError(
-            f"Existing deterministic output is missing model_id: {output_path}"
+            f"Existing deterministic output is missing model IDs or parameters: "
+            f"{output_path}"
         )
 
-    completed = pd.to_numeric(df["model_id"], errors="coerce")
-    completed = completed[np.isfinite(completed)]
+    expected = {int(model["model_id"]): model for model in models}
+    completed = set()
 
-    return set(completed.astype(int).tolist())
+    for row in df[required].itertuples(index=False, name=None):
+        raw_id = pd.to_numeric(row[0], errors="coerce")
+
+        if not np.isfinite(raw_id) or raw_id != int(raw_id):
+            raise RuntimeError(f"Invalid model_id in existing output: {output_path}")
+
+        model_id = int(raw_id)
+        model = expected.get(model_id)
+        saved_theta = np.asarray(pd.to_numeric(list(row[1:]), errors="coerce"), dtype=float)
+
+        if model is None or not np.allclose(saved_theta, [model[name] for name in theta_names], rtol=1.0e-12, atol=1.0e-12):
+            raise RuntimeError(
+                f"Existing deterministic output does not match this grid: "
+                f"model_id={model_id}, file={output_path}. "
+                "Preserve the existing CSV and use a new output filename."
+            )
+
+        if model_id in completed:
+            raise RuntimeError(
+                f"Duplicate model_id={model_id} in existing output: {output_path}"
+            )
+
+        completed.add(model_id)
+
+    return completed
 
 
 def _append_rows(output_path, rows):
@@ -255,7 +299,7 @@ def _append_rows(output_path, rows):
 
     frame = pd.DataFrame(rows)
 
-    write_header = not os.path.exists(output_path)
+    write_header = not os.path.exists(output_path) or os.path.getsize(output_path) == 0
 
     frame.to_csv(
         output_path,
@@ -344,7 +388,7 @@ def run_deterministic(config, physics_engine):
         raise ValueError("CHUNK_SIZE must be positive")
 
     output_path = _output_path(config)
-    completed_ids = _completed_model_ids(output_path)
+    completed_ids = _completed_model_ids(output_path, models)
 
     pending_models = [
         model
