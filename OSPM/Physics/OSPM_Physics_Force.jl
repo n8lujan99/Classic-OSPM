@@ -838,6 +838,9 @@ function make_potential_force_funcs(halo, R, nlegup, tabv, tabfr, Menc)
         t = x - (i0 - 1)
         return (1.0 - t) * arr[i0] + t * arr[i1]
     end
+    halo_axis_table_fixed = halo_axis_table
+    stellar_grid_fixed = stellar_grid
+    stellar_axis_table_fixed = stellar_axis_table
     @inline function Mstar_enc(rr)
         if !has_stars
             return 0.0
@@ -850,7 +853,7 @@ function make_potential_force_funcs(halo, R, nlegup, tabv, tabfr, Menc)
             if stellar_geom === :axisymmetric_density_grid
                 error("Mstar_enc is not physically defined for axisymmetric_density_grid. Use force diagnostics instead.")
             end
-            return stellar_Menc_light_grid(rr, ML, stellar_grid)
+            return stellar_Menc_light_grid(rr, ML, stellar_grid_fixed)
         else
             error("Unknown stellar model type: $(stellar_model[:type])")
         end
@@ -868,9 +871,9 @@ function make_potential_force_funcs(halo, R, nlegup, tabv, tabfr, Menc)
                 st, ct = _sincos_safe(theta)
                 Rf = rr * st
                 zf = rr * ct
-                return ML * _interp_axisym_potential(stellar_axis_table, Rf, zf)
+                return ML * _interp_axisym_potential(stellar_axis_table_fixed, Rf, zf)
             end
-            return stellar_Phi_light_grid(rr, ML, stellar_grid)
+            return stellar_Phi_light_grid(rr, ML, stellar_grid_fixed)
         else
             error("Unknown stellar model type: $(stellar_model[:type])")
         end
@@ -889,7 +892,7 @@ function make_potential_force_funcs(halo, R, nlegup, tabv, tabfr, Menc)
         frh = 0.0
         fth_h = 0.0
         if use_axisym_halo
-            frh, fth_h = halo_force_axisymmetric_spherical(rr, f64(theta), halo_axis_table)
+            frh, fth_h = halo_force_axisymmetric_spherical(rr, f64(theta), halo_axis_table_fixed)
         else
             frh = interp(tabfr, rr)
         end
@@ -906,11 +909,11 @@ function make_potential_force_funcs(halo, R, nlegup, tabv, tabfr, Menc)
             elseif stellar_type === :karl_light_grid
                 if stellar_geom === :axisymmetric_density_grid
                     fr_unit, fth_unit =
-                        stellar_force_axisymmetric_spherical(rr, f64(theta), stellar_axis_table)
+                        stellar_force_axisymmetric_spherical(rr, f64(theta), stellar_axis_table_fixed)
                     frst = ML * fr_unit
                     fth_st = ML * fth_unit
                 else
-                    Mst = stellar_Menc_light_grid(rr, ML, stellar_grid)
+                    Mst = stellar_Menc_light_grid(rr, ML, stellar_grid_fixed)
                     frst = -G * Mst / (rr * rr)
                 end
             else
