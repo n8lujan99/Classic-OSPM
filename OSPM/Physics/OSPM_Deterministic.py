@@ -5,7 +5,7 @@
 # This path intentionally bypasses the AI proposal system.
 # The model suite is defined directly in this file for now.
 #
-# Current experiment: Draco BH basin 1.
+# Legacy experiment: Draco BH basin 1. (Still selectable.)
 #   v0 / r_c = 0.035 -> 0.055 km/s/pc, 5 points
 #   r_c      = 500 -> 3500 pc, 8 points
 #   MBH      = 0 -> 4e5 Msun, 10 points
@@ -41,6 +41,20 @@ V0_MAX = 160.0
 REFERENCE_THETA = (128.614487, 2841.99179, 0.0, 3.88982)
 
 OUTPUT_CSV_NAME = "draco_deterministic_bh_basin_1.csv"
+FIXED_MASS_CSV_NAME = "draco_chi2_RoV_production6_fixed_mass.csv"
+FIXED_MASS_RADIUS_PC = 787.55163551
+FIXED_MASS_MSUN = 129609526.238633
+FIXED_MASS_RC_VALUES = [100.0, 200.0, 350.0, 500.0, 600.0, 675.0, 712.6]
+FIXED_MASS_MBH_VALUES = [0.0, 1.0e4, 5.0e4, 1.0e5, 2.5e5, 5.0e5, 1.0e6, 2.0e6]
+FIXED_MASS_ML_VALUES = [0.1, 1.0, 2.0, 2.8, 3.355077, 4.5, 6.0]
+G_PC_KMS2_MSUN = 4.30091e-3
+
+
+def _suite_name(config):
+    suite = str((config or {}).get("DETERMINISTIC_SUITE", "bh_basin_1")).strip().lower()
+    if suite not in ("bh_basin_1", "fixed_mass"):
+        raise ValueError(f"Unknown DETERMINISTIC_SUITE={suite!r}")
+    return suite
 
 
 # =============================================================================
@@ -171,14 +185,18 @@ def _output_path(config):
 
     os.makedirs(output_dir, exist_ok=True)
 
-    return os.path.join(output_dir, OUTPUT_CSV_NAME)
+    name = FIXED_MASS_CSV_NAME if _suite_name(config) == "fixed_mass" else OUTPUT_CSV_NAME
+    return os.path.join(output_dir, name)
 
 
 # =============================================================================
 # DRACO BH BASIN MODEL GRID
 # =============================================================================
 
-def generate_theta_set():
+def generate_theta_set(config=None):
+    if _suite_name(config) == "fixed_mass":
+        return _generate_fixed_mass_set(config)
+
     models = []
     model_id = 1
 
@@ -238,6 +256,105 @@ def generate_theta_set():
         flush=True,
     )
 
+    return models
+
+
+# =============================================================================
+# DRACO CONSTANT ENCLOSED DARK MATTER MASS GRID
+# =============================================================================
+
+def _fixed_mass_dm(v0, rc, r):
+    return v0**2 * r**3 / (G_PC_KMS2_MSUN * (rc**2 + r**2))
+
+
+def _fixed_mass_preflight(config, models):
+    # The deterministic runner bypasses ProposalConstraints in the AI daemon.
+    # Match its active Draco v0_rc checks without importing the daemon or torch.
+    if config.get("HALO_TYPE") != "nonsingular_isothermal" or config.get("HALO_PARAMETERIZATION") != "v0_rc":
+        raise ValueError("Fixed-mass suite requires the nonsingular_isothermal v0_rc halo")
+    if list(config.get("PARAMETER_NAMES", [])) != ["v0", "r_c", "MBH", "ML"]:
+        raise ValueError("Fixed-mass suite requires theta=[v0, r_c, MBH, ML]")
+    obs_cfg = config.get("OBSERVABLES", {}) or {}
+    if config.get("HALO_PARAMS") is not None or obs_cfg.get("HALO_PARAMS") is not None:
+        raise ValueError("Fixed-mass suite does not support halo parameter overrides")
+    if float(_config_option(config, "HALO_Q_AXIS_RATIO", "halo_q_axis_ratio", default=1.0)) != 1.0:
+        raise ValueError("Fixed-mass suite requires a spherical halo")
+    if config.get("LOCAL_DEBUG") or config.get("FIXED_THETA") is not None:
+        raise ValueError("Fixed-mass suite requires LOCAL_DEBUG=False and FIXED_THETA=None")
+    halo = config["HALO_CONSTRAINTS"]
+    total = config["ENCLOSED_MASS_CONSTRAINTS"]
+    if not halo.get("enabled") or not total.get("enabled"):
+        raise ValueError("Keep both Production5 mass-constraint blocks enabled")
+    bounds = np.asarray(config["THETA_BOUNDS"], dtype=float)
+    if bounds.shape != (4, 2) or not np.isfinite(bounds).all() or np.any(bounds[:, 0] > bounds[:, 1]):
+        raise ValueError("Invalid THETA_BOUNDS")
+    halo_r = float(halo["mass_radius_pc"])
+    halo_max = float(halo["mass_max_msun"])
+    slope_min_r = float(halo["effective_slope_rmin_pc"])
+    slope_max_r = float(halo["effective_slope_rmax_pc"])
+    slope_max = float(halo["effective_slope_max"])
+    total_r = float(total["mass_radius_pc"])
+    total_min = float(total["mass_min_msun"])
+    total_max = float(total["mass_max_msun"])
+    if not np.isfinite([halo_r, halo_max, slope_min_r, slope_max_r, slope_max, total_r, total_min, total_max]).all() or not (halo_r > 0 and halo_max > 0 and 0 < slope_min_r < slope_max_r and total_r > 0 and 0 <= total_min <= total_max):
+        raise ValueError("Invalid fixed-mass constraint settings")
+
+    # Same physical cell-center luminosity quadrature as ProposalConstraints.
+    stellar = config["STELLAR_MODEL"]
+    if stellar["type"] != "karl_light_grid" or stellar["geometry"] != "axisymmetric_density_grid":
+        raise ValueError("Fixed-mass suite requires the Draco axisymmetric stellar grid")
+    cols = [stellar["R_cyl_col"], stellar["z_col"], stellar["luminosity_col"]]
+    grid = pd.read_csv(stellar["grid_csv"], usecols=cols)
+    R, z, luminosity = (grid[col].to_numpy(dtype=float) for col in cols)
+    if len(R) == 0 or not np.isfinite([R, z, luminosity]).all() or np.any(R < 0.0) or np.any(luminosity < 0.0):
+        raise ValueError("Invalid axisymmetric stellar force grid for enclosed mass")
+    grid_total = float(luminosity.sum())
+    ltot = float(stellar["Ltot"])
+    if not np.isfinite([grid_total, ltot]).all() or grid_total <= 0.0 or ltot <= 0.0:
+        raise ValueError("Invalid total luminosity")
+    lenc = float(luminosity[np.hypot(R, z) <= total_r].sum())
+    print(f"[FIXED MASS LIGHT] grid_Lsun={grid_total:.9g} configured_Ltot={ltot:.9g} enclosed_Lsun={lenc:.9g}", flush=True)
+    if not np.isclose(grid_total, ltot, rtol=0.01, atol=0.0):
+        print("[FIXED MASS LIGHT WARNING] grid luminosity differs from configured Ltot by more than 1%; verify Julia force normalization", flush=True)
+
+    # Same density-weighted slope and 1025-point trapezoidal quadrature.
+    r = np.linspace(slope_min_r, slope_max_r, 1025)
+    integrate = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+    total_masses = []
+    halo_masses = []
+    slopes = []
+    for model in models:
+        theta = np.asarray([model[k] for k in ("v0", "r_c", "MBH", "ML")], dtype=float)
+        v0, rc, mbh, ml = theta
+        if not np.isfinite(theta).all() or np.any(theta < bounds[:, 0]) or np.any(theta > bounds[:, 1]) or v0 <= 0 or rc <= 0 or mbh < 0 or ml < 0:
+            raise ValueError(f"Fixed-mass model outside theta bounds: {model}")
+        fixed_mass = _fixed_mass_dm(v0, rc, FIXED_MASS_RADIUS_PC)
+        dm = _fixed_mass_dm(v0, rc, halo_r)
+        x = (r / rc)**2
+        rho = (3.0 + x) / (1.0 + x)**2
+        slope = float(integrate((2.0*x/(3.0+x) - 4.0*x/(1.0+x))*rho, r) / integrate(rho, r))
+        mass_total = _fixed_mass_dm(v0, rc, total_r) + mbh + ml*lenc
+        if not np.isclose(fixed_mass, FIXED_MASS_MSUN, rtol=1.0e-12, atol=0.0) or not np.isfinite([dm, slope, mass_total]).all() or dm > halo_max or slope > slope_max or not total_min <= mass_total <= total_max:
+            raise ValueError(f"Fixed-mass constraint failure: {model}; DM={dm} slope={slope} total={mass_total}")
+        total_masses.append(mass_total)
+        halo_masses.append(dm)
+        slopes.append(slope)
+    print(f"[FIXED MASS PREFLIGHT] PASS models={len(models)} DM_range={min(halo_masses):.9g}..{max(halo_masses):.9g} slope_range={min(slopes):.9g}..{max(slopes):.9g} total_range={min(total_masses):.9g}..{max(total_masses):.9g}", flush=True)
+
+
+def _generate_fixed_mass_set(config):
+    models = []
+    r = FIXED_MASS_RADIUS_PC
+    for rc in FIXED_MASS_RC_VALUES:
+        v0 = float(np.sqrt(G_PC_KMS2_MSUN * FIXED_MASS_MSUN * (rc**2 + r**2) / r**3))
+        for MBH in FIXED_MASS_MBH_VALUES:
+            for ML in FIXED_MASS_ML_VALUES:
+                models.append({"model_id": len(models) + 1, "v0": v0, "r_c": float(rc), "MBH": float(MBH), "ML": float(ML)})
+    expected = len(FIXED_MASS_RC_VALUES) * len(FIXED_MASS_MBH_VALUES) * len(FIXED_MASS_ML_VALUES)
+    if len(models) != expected or len({(m["v0"], m["r_c"], m["MBH"], m["ML"]) for m in models}) != expected:
+        raise RuntimeError("Fixed-mass suite generation failed")
+    _fixed_mass_preflight(config, models)
+    print(f"[DETERMINISTIC GRID] suite=fixed_mass models={len(models)} halo_only={sum(m['MBH'] == 0.0 for m in models)} radius_pc={r} mass_msun={FIXED_MASS_MSUN}", flush=True)
     return models
 
 
@@ -381,7 +498,7 @@ def run_deterministic(config, physics_engine):
         )
     ).strip().lower()
 
-    models = generate_theta_set()
+    models = generate_theta_set(config)
 
     batch_size = int(config["CHUNK_SIZE"])
     if batch_size <= 0:

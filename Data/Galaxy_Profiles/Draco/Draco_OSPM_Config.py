@@ -4,7 +4,8 @@
 from pathlib import Path
 
 LOCAL_DEBUG = False
-RUN_MODE = "ai"
+RUN_MODE = "deterministic"
+DETERMINISTIC_SUITE = "fixed_mass"
 PROFILE_ROOT = Path(__file__).resolve().parent
 if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
@@ -18,7 +19,7 @@ MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
 MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"draco_{MANUAL_RUN_ID}.csv"
 
 # CHANGE FOR NEW RUNS
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production5.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production6_fixed_mass.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -32,6 +33,7 @@ CONFIG = {
     "LOCAL_DEBUG": LOCAL_DEBUG,
     "FIXED_THETA": FIXED_THETA,
     "RUN_MODE" : RUN_MODE,
+    "DETERMINISTIC_SUITE": DETERMINISTIC_SUITE,
     "HALO_TYPE": "nonsingular_isothermal",
     "HALO_PARAMETERIZATION": "v0_rc",
     "PARAMETER_NAMES": ["v0", "r_c", "MBH", "ML"],
