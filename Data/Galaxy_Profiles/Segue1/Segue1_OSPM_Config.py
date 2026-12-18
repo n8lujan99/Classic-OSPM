@@ -4,19 +4,14 @@
 # Shared solver, orbit-library, AI, deck, and runtime defaults come from OSPM/load_config.py.
 # ========================================================================================================================
 from pathlib import Path
-LOCAL_DEBUG = True
+LOCAL_DEBUG = False
 RUN_MODE = "ai"
 PROFILE_ROOT = Path(__file__).resolve().parent
 if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Segue1_karl_observables.csv"
 # ========================================================================================================================
-
-
-#INITIAL_THETA = [13.320825619743976, 27.64513174995341, 2.0e5, 1.433594982833482]
-#INITIAL_THETA = [13.320825619743976, 27.64513174995341, 3.0e5, 1.433594982833482]
 INITIAL_THETA = [13.320825619743976, 27.64513174995341, 6.0e5, 1.433594982833482]
-
 
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
 MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
@@ -175,7 +170,6 @@ CONFIG = {
     "MAX_DISTANCE": 2e3,
     "MBH_LOG_FLOOR": 1.0e3,
     "MBH_ZERO_FRACTION": 0.10,
-
-    "EVAL_VARIANTS": ["full"],
+    "EVAL_VARIANTS": ["full", "no_bh", "no_halo"],
     "CSV_PATH": str(MANUAL_CSV_PATH if LOCAL_DEBUG else PRODUCTION_CSV_PATH),
 }

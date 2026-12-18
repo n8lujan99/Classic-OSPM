@@ -2,24 +2,25 @@
 # OSPM_Config_Center — Draco
 # ========================================================================================================================
 from pathlib import Path
+import os
 
 LOCAL_DEBUG = False
-RUN_MODE = "deterministic"
-DETERMINISTIC_SUITE = "fixed_mass"
+RUN_MODE = "ai"
+PLUNGING_RMIN_SCALE = os.environ.get("OSPM_DRACO_PLUNGING_RMIN_SCALE")
+DETERMINISTIC_SUITE = "fixed_mass" if PLUNGING_RMIN_SCALE is None else "plunging_orbits"
 PROFILE_ROOT = Path(__file__).resolve().parent
 if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-INITIAL_THETA = [36.37237976250118, 689.4149277765479, 258028.98984623005, 1.9487773280487213]
+INITIAL_THETA = [35.87910717666423, 712.6, 0.0, 3.355077]
 
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
 MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
-
 MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"draco_{MANUAL_RUN_ID}.csv"
 
 # CHANGE FOR NEW RUNS
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production6_fixed_mass.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production7.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -34,29 +35,28 @@ CONFIG = {
     "FIXED_THETA": FIXED_THETA,
     "RUN_MODE" : RUN_MODE,
     "DETERMINISTIC_SUITE": DETERMINISTIC_SUITE,
+    "ORBIT_INNER_RMIN_SCALE": 1.0 if PLUNGING_RMIN_SCALE is None else float(PLUNGING_RMIN_SCALE),
     "HALO_TYPE": "nonsingular_isothermal",
     "HALO_PARAMETERIZATION": "v0_rc",
     "PARAMETER_NAMES": ["v0", "r_c", "MBH", "ML"],
     "INITIAL_THETA": INITIAL_THETA,
 
     "THETA_BOUNDS": [
-        (0.0, 39.34),
-        (25.0, 712.6),
+        (0.0, 100.0),
+        (25.0, 2500.0),
         (0.0, 4e6),
         (0.1, 6.0),
     ],
-    # Literature-informed halo ceilings — Vitral et al. (2024)
-    # Relaxed density-slope bound for the Production3 sensitivity experiment.
+
     "HALO_CONSTRAINTS": {
         "enabled": True,
         "mass_radius_pc": 900.0,
         "mass_max_msun": 1.99e8,
         "effective_slope_rmin_pc": 42.0,
         "effective_slope_rmax_pc": 297.0,
-        "effective_slope_max": -0.19,
+        "effective_slope_max": 0.0,
     },
-    # Total enclosed dynamical mass — Vitral et al. (2024)
-    # Includes dark matter, central black hole, and stellar mass.
+
     "ENCLOSED_MASS_CONSTRAINTS": {
         "enabled": True,
         "mass_radius_pc": 900.0,
@@ -168,7 +168,9 @@ CONFIG = {
     "POTENTIAL_EXTENT": 10.0,
     "MBH_LOG_FLOOR": 1.0e3,
     "MBH_ZERO_FRACTION": 0.10,
-    "MAX_RUNS": 1000,
+    "MAX_RUNS": 300000,
+    "EXPLORE_FRACTION": 0.30,
+    "BASIN_MIN_PASS": 5000,
     "BATCH_SIZE": 10,
     "MIN_BATCH_SIZE": 10,
     "MAX_BATCH_SIZE": 10,
