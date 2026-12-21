@@ -164,7 +164,7 @@ const _OBSERVABLES_LOCK = ReentrantLock()
 const _D3_TRACER_CACHE = Dict{Tuple{String,UInt64,UInt64},D3TracerConstraints}()
 const _D3_TRACER_LOCK = ReentrantLock()
 
-const _HALO_CTX_CACHE = Dict{Tuple{Float64,Float64,Float64,Float64,UInt64,Symbol,Float64,Int,Float64,Float64},HaloContext}()
+const _HALO_CTX_CACHE = Dict{Tuple{Float64,Float64,Float64,Float64,UInt64,Symbol,Float64,Int,Float64,Float64,Float64},HaloContext}()
 const _HALO_LOCK = ReentrantLock()
 # ========================================================================================================================
 # §3  SMALL UTILITIES

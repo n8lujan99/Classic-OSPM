@@ -316,8 +316,13 @@ def load_config():
         ("ORBIT_RMAX_PC", 0.0),
         ("ORBIT_EXTRA_SHELLS", 0),
         ("ORBIT_PROJECTION_NPHI", 0),
+        ("ORBIT_INNER_RMIN_SCALE", 1.0),
     ):
         cfg.setdefault(key, default)
+        if key == "ORBIT_INNER_RMIN_SCALE":
+            cfg[key] = float(cfg[key])
+            if cfg[key] not in (1.0, 0.1, 0.01):
+                raise ValueError("ORBIT_INNER_RMIN_SCALE must be 1.0, 0.1, or 0.01")
         _ospm_os.environ["OSPM_" + key] = str(cfg[key])
 
     cfg.setdefault("LOSVD_CIRCULAR_PHOTOMETRY", False)

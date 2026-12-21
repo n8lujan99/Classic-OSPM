@@ -3,7 +3,6 @@
 # ========================================================================================================================
 from pathlib import Path
 import os
-
 LOCAL_DEBUG = False
 RUN_MODE = "ai"
 PLUNGING_RMIN_SCALE = os.environ.get("OSPM_DRACO_PLUNGING_RMIN_SCALE")
@@ -20,7 +19,7 @@ MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
 MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"draco_{MANUAL_RUN_ID}.csv"
 
 # CHANGE FOR NEW RUNS
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production7.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production8.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -44,7 +43,7 @@ CONFIG = {
     "THETA_BOUNDS": [
         (0.0, 100.0),
         (25.0, 2500.0),
-        (0.0, 4e6),
+        (1e6, 1e7),
         (0.1, 6.0),
     ],
 
@@ -56,14 +55,12 @@ CONFIG = {
         "effective_slope_rmax_pc": 297.0,
         "effective_slope_max": 0.0,
     },
-
     "ENCLOSED_MASS_CONSTRAINTS": {
         "enabled": True,
         "mass_radius_pc": 900.0,
         "mass_min_msun": 9.42e7,
         "mass_max_msun": 1.95e8,
     },
-
     "RA0_DEG": 260.0517,
     "DEC0_DEG": 57.9153,
     "DISTANCE_PC": 76000.0,
@@ -124,9 +121,7 @@ CONFIG = {
     "DEC_COL": "dec",
     "VLOS_COL": "vlos",
     "SURFACE_BRIGHTNESS_CSV": str(PROFILE_ROOT / "Draco_surface_brightness.csv"),
-
     "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Draco_losvd_bins_geometric.csv"),
-
     "DATA_CSV": str(PROFILE_ROOT / "Draco_stars.csv"),
     "LOSVD_TARGET_MODE": "resolved_stars",
     "LOSVD_FIT_STATISTIC": "legacy_chi2",
@@ -167,7 +162,8 @@ CONFIG = {
     "MAX_DISTANCE": 5e3,
     "POTENTIAL_EXTENT": 10.0,
     "MBH_LOG_FLOOR": 1.0e3,
-    "MBH_ZERO_FRACTION": 0.10,
+    "MBH_ZERO_FRACTION": 0.0,
+    "ALT_TRIGGER_DELTA_CHI2": -1.0,
     "MAX_RUNS": 300000,
     "EXPLORE_FRACTION": 0.30,
     "BASIN_MIN_PASS": 5000,

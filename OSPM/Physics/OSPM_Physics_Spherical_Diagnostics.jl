@@ -160,8 +160,9 @@ function _print_orbit_failure_diagnostics(st::OrbitWorkState, model_index::Int)
     cell_abs_drift_max = Dict{Tuple{Int,Int},Float64}()
     cell_rel_drift_max = Dict{Tuple{Int,Int},Float64}()
 
+    plunging_diag = get(ENV, "OSPM_DIAG_PLUNGING_ORBITS", "0") == "1"
     @inbounds for c in st.launch_order
-        _, lfrac_id, third_id = _orbit_grid_indices(c, st.Nshells, nlfrac, nthird)
+        shell_id, lfrac_id, third_id = _orbit_grid_indices(c, st.Nshells, nlfrac, nthird)
 
         stage = st.failure_stage[c]
         stage_reason = stage === :launch_failed ? st.launch_failure_state[c] : stage
@@ -169,6 +170,10 @@ function _print_orbit_failure_diagnostics(st::OrbitWorkState, model_index::Int)
         absolute_drift = st.max_energy_drift[c]
         relative_drift = st.max_relative_energy_drift[c]
         cell = (lfrac_id, third_id)
+
+        if plunging_diag && !st.success_flags[c]
+            println("[PLUNGING ORBIT FAILURE] i=", model_index, " orbit_id=", c, " shell_id=", shell_id, " lfrac_id=", lfrac_id, " third_id=", third_id, " stage=", stage_reason, " termination=", termination, " rapo_pc=", st.shells[shell_id] / pc, " launch_r_pc=", st.launch_r0[c] / pc, " min_sampled_r_pc=", isfinite(st.min_r_reached[c]) ? st.min_r_reached[c] / pc : NaN, " launch_energy=", st.launch_energy[c], " launch_Lz=", st.launch_lz[c], " max_rel_energy_drift=", relative_drift, " sos_points=", st.sos_points[c])
+        end
 
         total_stage_counts[stage_reason] = get(total_stage_counts, stage_reason, 0) + 1
         total_termination_counts[termination] = get(total_termination_counts, termination, 0) + 1
@@ -1111,6 +1116,112 @@ function _print_phase_volume_diagnostics!(i::Int, phase_diag)
             " raw_max=", phase_diag.raw_phase_volume_max,
             " wphase_min=", phase_diag.wphase_min,
             " wphase_max=", phase_diag.wphase_max)
+    end
+    return nothing
+end
+
+
+# Optional controlled refits: preserve the full integrated library and its phase-volume normalization.
+function _audit_outer_shell_refits(st::OrbitWorkState, successful_columns::Vector{Int}, A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, A_kinematic::Matrix{Float64}, light_target::Vector{Float64}, light_sigma::Vector{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64}, w::Vector{Float64}, wphase::Vector{Float64}, wdiag; model_index::Int, alphat::Float64, light_rel_tol::Float64, light_sigma_tol::Float64, delta_chi2_iter_tol::Float64, maxiter::Int, entropy_floor::Float64, apfac::Float64)
+    ncol = length(w)
+    ncol > 0 && iseven(ncol) || error("Outer-shell audit requires paired nonempty orbit columns")
+    length(successful_columns) == length(wphase) == ncol || error("Outer-shell audit column/weight mismatch")
+    size(A_light, 2) == size(A_losvd, 2) == size(A_kinematic, 2) == ncol || error("Outer-shell audit matrix/weight mismatch")
+    all(isfinite, w) || error("Outer-shell audit requires finite baseline weights")
+    nbase = ncol ÷ 2
+    shell_pc = zeros(Float64, nbase)
+    min_r_pc = zeros(Float64, nbase)
+    lfrac = zeros(Float64, nbase)
+    launch_ltot_frac = zeros(Float64, nbase)
+
+    @inbounds for j in 1:nbase
+        col_pro = successful_columns[2 * j - 1]
+        col_ret = successful_columns[2 * j]
+        isodd(col_pro) && col_ret == col_pro + 1 || error("Outer-shell audit requires aligned prograde/retrograde pairs")
+        c = (col_pro + 1) ÷ 2
+        shell_id, lfrac_id, _ = _orbit_grid_indices(c, st.Nshells, length(st.Lfrac), length(st.third_launches))
+        shell_pc[j] = f64(st.shells[shell_id]) / pc
+        min_r_pc[j] = f64(st.min_r_reached[c]) / pc
+        lfrac[j] = f64(st.Lfrac[lfrac_id])
+        sintheta = abs(sin(f64(st.launch_theta0[c])))
+        launch_ltot_frac[j] = sintheta > EPS_SIN ? lfrac[j] / sintheta : NaN
+    end
+    all(isfinite, shell_pc) && all(>(0.0), shell_pc) && all(isfinite, min_r_pc) && all(isfinite, launch_ltot_frac) || error("Outer-shell audit has invalid orbit-family metadata")
+    velocity_centers_kms = 0.5e-3 .* (st.velocity_edges[1:end-1] .+ st.velocity_edges[2:end])
+    positive_atol = 100.0 * eps(Float64) * max(1.0, maximum(abs.(light_target)))
+    positive_rows = findall(>(positive_atol), light_target)
+    diag_value(d, key, default) = d === nothing ? default : (hasproperty(d, key) ? getproperty(d, key) : default)
+
+    function report_fit(cutoff_pc, wfit, d, solver_ok, keep_pairs, excluded_baseline_weight)
+        valid_weights = length(wfit) == ncol && all(isfinite, wfit) && sum(wfit) > 0.0
+        accepted = solver_ok && diag_value(d, :light_constraint_ok, false) && diag_value(d, :solver_converged, false)
+        score = valid_weights ? losvd_chi2_state(A_losvd, wfit, losvd_target, losvd_sigma, st.Nspatial, st.Nvbin) : nothing
+        chi2 = score === nothing ? Inf : score.chi_total
+        println("[OUTER SHELL AUDIT RESULT] i=", model_index, " cutoff_pc=", cutoff_pc, " accepted=", accepted, " solver_ok=", solver_ok, " solver_converged=", diag_value(d, :solver_converged, false), " light_constraint_ok=", diag_value(d, :light_constraint_ok, false), " chi2=", chi2, " retained_base_orbits=", count(identity, keep_pairs), " excluded_base_orbits=", nbase - count(identity, keep_pairs), " excluded_baseline_weight=", excluded_baseline_weight, " iterations=", diag_value(d, :iterations, 0), " light_rel=", diag_value(d, :max_light_relative_residual, Inf), " light_sigma=", diag_value(d, :max_light_sigma_residual, Inf), " normalization_error=", diag_value(d, :normalization_error, Inf), " failure_reason=", diag_value(d, :failure_reason, :missing_diagnostics))
+        score === nothing && return nothing
+
+        @inbounds for ib in 1:st.Nspatial
+            pair_contribution = zeros(Float64, nbase)
+            available_pairs = 0
+            for j in 1:nbase
+                keep_pairs[j] || continue
+                jpro = 2 * j - 1
+                jret = 2 * j
+                apro = A_kinematic[ib, jpro]
+                aret = A_kinematic[ib, jret]
+                (apro > 0.0 || aret > 0.0) && (available_pairs += 1)
+                pair_contribution[j] = apro * wfit[jpro] + aret * wfit[jret]
+            end
+            projected = sum(pair_contribution)
+            fraction = mask -> (projected > 0.0 ? sum(pair_contribution[mask]) / projected : NaN)
+            effective_pairs = projected > 0.0 ? projected^2 / sum(abs2, pair_contribution) : 0.0
+            mean_min_r_pc = projected > 0.0 ? dot(pair_contribution, min_r_pc) / projected : NaN
+            rows = ((ib - 1) * st.Nvbin + 1):(ib * st.Nvbin)
+            model_hist = score.model[rows]
+            target_hist = score.effective_target[rows]
+            inside = sum(model_hist)
+            target_light = sum(target_hist)
+            model_rms = inside > 0.0 ? sqrt(max(0.0, dot(model_hist, abs2.(velocity_centers_kms)) / inside)) : NaN
+            target_rms = target_light > 0.0 ? sqrt(max(0.0, dot(target_hist, abs2.(velocity_centers_kms)) / target_light)) : NaN
+            outside_fraction = projected > 0.0 ? max(0.0, projected - inside) / projected : NaN
+            println("[OUTER SHELL AUDIT APERTURE] i=", model_index, " cutoff_pc=", cutoff_pc, " accepted=", accepted, " aperture=", ib, " Rlo_pc=", st.losvd_aperture_ranges[ib][1] / pc, " Rhi_pc=", st.losvd_aperture_ranges[ib][2] / pc, " chi2=", score.chi_by_spatial[ib], " projected_light=", projected, " target_light=", target_light, " model_rms_kms=", model_rms, " target_rms_kms=", target_rms, " outside_fraction=", outside_fraction, " available_base_orbits=", available_pairs, " effective_base_orbits=", effective_pairs, " mean_sampled_min_r_pc=", mean_min_r_pc, " light_frac_min_r_lt_5pc=", fraction(min_r_pc .< 5.0), " light_frac_min_r_lt_10pc=", fraction(min_r_pc .< 10.0), " light_frac_min_r_lt_30pc=", fraction(min_r_pc .< 30.0), " light_frac_shell_lt_30pc=", fraction(shell_pc .< 30.0), " light_frac_shell_lt_45p5pc=", fraction(shell_pc .< 45.5), " light_frac_lz_le_0p2=", fraction(lfrac .<= 0.2), " light_frac_launch_ltot_ge_0p7=", fraction(launch_ltot_frac .>= 0.7))
+        end
+        return nothing
+    end
+
+    println("[OUTER SHELL AUDIT] i=", model_index, " cutoffs_pc=30.0,45.5", " full_phase_volume_normalization_retained=true", " all_light_and_losvd_targets_retained=true", " diagnostic_only=true")
+    report_fit(0.0, w, wdiag, true, trues(nbase), 0.0)
+    for cutoff_pc in (30.0, 45.5)
+        keep_pairs = shell_pc .>= cutoff_pc
+        keep = falses(ncol)
+        keep[1:2:end] .= keep_pairs
+        keep[2:2:end] .= keep_pairs
+        excluded_baseline_weight = sum(w[.!keep])
+        try
+            if !any(keep)
+                println("[OUTER SHELL AUDIT SKIP] i=", model_index, " cutoff_pc=", cutoff_pc, " reason=no_retained_orbits")
+                continue
+            end
+            A_light_sub = A_light[:, keep]
+            A_losvd_sub = A_losvd[:, keep]
+            wphase_sub = wphase[keep]
+            unsupported_rows = [row for row in positive_rows if !any(>(0.0), @view(A_light_sub[row, :]))]
+            println("[OUTER SHELL AUDIT SUPPORT] i=", model_index, " cutoff_pc=", cutoff_pc, " retained_base_orbits=", count(identity, keep_pairs), " positive_light_rows=", length(positive_rows), " unsupported_positive_light_rows=", length(unsupported_rows), " unsupported_light_row_ids=", isempty(unsupported_rows) ? "none" : join(first(unsupported_rows, min(20, length(unsupported_rows))), ","))
+            if !isempty(unsupported_rows) && light_rel_tol < 1.0
+                println("[OUTER SHELL AUDIT SKIP] i=", model_index, " cutoff_pc=", cutoff_pc, " reason=unsupported_positive_light_rows", " accepted=false", " excluded_baseline_weight=", excluded_baseline_weight)
+                continue
+            end
+            w_sub, ok_sub, diag_sub = solve_weights(A_light_sub, A_losvd_sub, copy(light_target), copy(light_sigma), copy(losvd_target), copy(losvd_sigma); Nspatial=st.Nspatial, Nvbin=st.Nvbin, alphat=alphat, light_rel_tol=light_rel_tol, light_sigma_tol=light_sigma_tol, delta_chi2_iter_tol=delta_chi2_iter_tol, wphase=wphase_sub, maxiter=maxiter, seed=UInt(model_index), entropy_floor=entropy_floor, apfac=apfac, return_diag=true)
+            if length(w_sub) != count(identity, keep)
+                println("[OUTER SHELL AUDIT ERROR] i=", model_index, " cutoff_pc=", cutoff_pc, " reason=subset_weight_length_mismatch")
+                continue
+            end
+            wfit = zeros(Float64, ncol)
+            wfit[keep] .= w_sub
+            report_fit(cutoff_pc, wfit, diag_sub, ok_sub, keep_pairs, excluded_baseline_weight)
+        catch audit_error
+            println("[OUTER SHELL AUDIT ERROR] i=", model_index, " cutoff_pc=", cutoff_pc, " error=", sprint(showerror, audit_error))
+        end
     end
     return nothing
 end

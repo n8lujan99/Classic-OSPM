@@ -1715,6 +1715,7 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
         st.final_energy_diag[c_claim] = diag.final_energy
         st.max_energy_drift[c_claim] = max_abs_drift
         st.max_relative_energy_drift[c_claim] = max_rel_drift
+        isfinite(diag.minimum_r) && (st.min_r_reached[c_claim] = min(st.min_r_reached[c_claim], diag.minimum_r))
     end
 
     while true
@@ -2364,7 +2365,7 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
     admission_lock = ReentrantLock()
     scheduler_counters = (initial_claims=Threads.Atomic{Int}(0), dynamic_claims=Threads.Atomic{Int}(0), initializing_models=Threads.Atomic{Int}(0), orbit_models=Threads.Atomic{Int}(0), orbit_workers=Threads.Atomic{Int}(0), helper_workers=Threads.Atomic{Int}(0), finishing_waiters=Threads.Atomic{Int}(0), finishing_models=Threads.Atomic{Int}(0), weight_models=Threads.Atomic{Int}(0), active_model_owners=Threads.Atomic{Int}(0), completed_models=Threads.Atomic{Int}(0), stop_monitor=Threads.Atomic{Int}(0))
     julia_stage_timing = get(ENV, "OSPM_DIAG_JULIA_STAGE_TIMING", "0") == "1" || get(ENV, "OSPM_DIAG_PIPELINE_TIMING", "0") == "1"
-    orbit_failure_diag = julia_stage_timing || get(ENV, "OSPM_DIAG_ORBIT_FAILURES", "0") == "1"
+    orbit_failure_diag = julia_stage_timing || get(ENV, "OSPM_DIAG_ORBIT_FAILURES", "0") == "1" || get(ENV, "OSPM_DIAG_PLUNGING_ORBITS", "0") == "1"
 
     function _julia_stage_begin(i::Int, stage::String, tid::Int)
         t0_ns = time_ns()
@@ -2925,6 +2926,17 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
                     continue
                 end
 
+                    if get(ENV, "OSPM_DIAG_OUTER_SHELL_REFITS", "0") == "1"
+                        if losvd_target_mode_sym === :resolved_stars && losvd_fit_statistic_sym === :legacy_chi2
+                            try
+                                _audit_outer_shell_refits(ws, coverage.successful_columns, A_light_fit, A_losvd, A_kinematic, light_target_fit, light_sigma_fit, losvd_target, losvd_sigma, w, wphase_use, wdiag; model_index=i, alphat=alphat, light_rel_tol=light_rel_tol, light_sigma_tol=light_sigma_tol, delta_chi2_iter_tol=delta_chi2_iter_tol, maxiter=maxiter, entropy_floor=entropy_floor, apfac=apfac)
+                            catch audit_error
+                                println("[OUTER SHELL AUDIT ERROR] i=", i, " error=", sprint(showerror, audit_error))
+                            end
+                        else
+                            println("[OUTER SHELL AUDIT SKIP] i=", i, " reason=requires_resolved_stars_legacy_chi2")
+                        end
+                    end
                     status[i] = 0
                     Threads.atomic_xchg!(ws.phase, 3)
                 catch e

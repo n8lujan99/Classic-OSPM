@@ -925,12 +925,34 @@ function make_potential_force_funcs(halo, R, nlegup, tabv, tabfr, Menc)
     return pot, frc, R
 end
 
-function build_halo_context(rho_s, r_s, MBH, ML, halo_type; stellar_model=nothing, nR=DEFAULT_NR, rmax_factor=DEFAULT_RMAX_FACTOR, required_rmax_m::Float64=0.0, halo_q_axis_ratio=1.0, halo_params=nothing)
+function _orbit_inner_rmin_scale()
+    scale = parse(Float64, get(ENV, "OSPM_ORBIT_INNER_RMIN_SCALE", "1.0"))
+    scale in (1.0, 0.1, 0.01) || error("Orbit inner radius scale must be 1.0, 0.1, or 0.01")
+    return scale
+end
+
+function build_halo_context(rho_s, r_s, MBH, ML, halo_type; stellar_model=nothing, nR=DEFAULT_NR, rmax_factor=DEFAULT_RMAX_FACTOR, required_rmax_m::Float64=0.0, halo_q_axis_ratio=1.0, halo_params=nothing, inner_rmin_scale::Float64=_orbit_inner_rmin_scale())
     isfinite(required_rmax_m) && required_rmax_m >= 0.0 || error("required_rmax_m must be finite and nonnegative")
     halo = halo_from_theta(rho_s, r_s, MBH, ML; halo_type=halo_type, stellar_model=stellar_model, halo_q_axis_ratio=halo_q_axis_ratio, halo_params=halo_params)
     halo_scaled_rmax = rmax_factor * halo[:rs]
     rmax_use = max(halo_scaled_rmax, required_rmax_m)
     R = build_R_halo_physical(nR; rmin=halo[:rmin], rmax=rmax_use)
+    inner_rmin_scale in (1.0, 0.1, 0.01) || error("Invalid orbit inner radius scale")
+    if inner_rmin_scale < 1.0
+        halo[:type] === :nonsingular_isothermal || error("Plunging-orbit audit currently requires a nonsingular isothermal halo")
+        nR >= 2 || error("Plunging-orbit audit requires at least two force-grid points")
+        # Preserve the original logarithmic spacing and exterior grid knots.
+        # Extend the supported force and potential together, not the stop guard alone.
+        log_rmin = log10(f64(halo[:rmin]))
+        log_step = (log10(rmax_use) - log_rmin) / (nR - 1)
+        isfinite(log_step) && log_step > 0.0 || error("Invalid force-grid spacing")
+        n_extra = ceil(Int, -log10(inner_rmin_scale) / log_step)
+        R = vcat([10.0^(log_rmin - k * log_step) for k in n_extra:-1:1], R)
+        halo[:rmin] = first(R)
+    end
+    if get(ENV, "OSPM_DIAG_PLUNGING_ORBITS", "0") == "1"
+        println("[PLUNGING FORCE DOMAIN] requested_scale=", inner_rmin_scale, " rmin_pc=", first(R) / pc, " rmin_stop_pc=", DEFAULT_STOP_RMIN_FACTOR * f64(halo[:rmin]) / pc, " grid_points=", length(R), " original_grid_points=", nR, " MBH_msun=", MBH, " v0_kms=", rho_s, " rc_pc=", r_s, " ML=", ML)
+    end
     tabv, tabfr, Menc = tables_spherical(R, 1, halo, rho_interp)
     pot, frc, _ = make_potential_force_funcs(halo, R, 1, tabv, tabfr, Menc)
     HaloContext(halo, f64.(R), tabv, tabfr, Menc, pot, frc)
@@ -944,12 +966,13 @@ function get_halo_context(rho_s, r_s, MBH, ML, halo_type; stellar_model=nothing,
     halo_for_sig = halo_from_theta(rho_s, r_s, MBH, ML; halo_type=ht, stellar_model=nothing, halo_q_axis_ratio=qh, halo_params=halo_params)
     ksig = ht === :legacy_halo ? legacy_halo_sig(halo_for_sig) : UInt(0)
     combined_sig = hash((sig, ksig))
-    key = (_quant(f64(rho_s)), _quant(f64(r_s)), _quant(f64(MBH)), _quant(f64(ML)), combined_sig, ht, _quant(qh), nR, _quant(f64(rmax_factor)), _quant(required_rmax_m / pc))
+    inner_rmin_scale = _orbit_inner_rmin_scale()
+    key = (_quant(f64(rho_s)), _quant(f64(r_s)), _quant(f64(MBH)), _quant(f64(ML)), combined_sig, ht, _quant(qh), nR, _quant(f64(rmax_factor)), _quant(required_rmax_m / pc), inner_rmin_scale)
     lock(_HALO_LOCK)
     ctx = get(_HALO_CTX_CACHE, key, nothing)
     unlock(_HALO_LOCK)
     ctx !== nothing && return ctx
-    newctx = build_halo_context(rho_s, r_s, MBH, ML, ht; stellar_model=stellar_model, nR=nR, rmax_factor=rmax_factor, required_rmax_m=required_rmax_m, halo_q_axis_ratio=qh, halo_params=halo_params)
+    newctx = build_halo_context(rho_s, r_s, MBH, ML, ht; stellar_model=stellar_model, nR=nR, rmax_factor=rmax_factor, required_rmax_m=required_rmax_m, halo_q_axis_ratio=qh, halo_params=halo_params, inner_rmin_scale=inner_rmin_scale)
     lock(_HALO_LOCK)
     ctx = get(_HALO_CTX_CACHE, key, nothing)
     if ctx === nothing

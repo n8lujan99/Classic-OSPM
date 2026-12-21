@@ -42,6 +42,9 @@ REFERENCE_THETA = (128.614487, 2841.99179, 0.0, 3.88982)
 
 OUTPUT_CSV_NAME = "draco_deterministic_bh_basin_1.csv"
 FIXED_MASS_CSV_NAME = "draco_chi2_RoV_production6_fixed_mass.csv"
+PLUNGING_CSV_STEM = "draco_plunging_orbits_rmin"
+PLUNGING_RC_PC = 712.6
+PLUNGING_ML = 3.355077
 FIXED_MASS_RADIUS_PC = 787.55163551
 FIXED_MASS_MSUN = 129609526.238633
 FIXED_MASS_RC_VALUES = [100.0, 200.0, 350.0, 500.0, 600.0, 675.0, 712.6]
@@ -52,7 +55,7 @@ G_PC_KMS2_MSUN = 4.30091e-3
 
 def _suite_name(config):
     suite = str((config or {}).get("DETERMINISTIC_SUITE", "bh_basin_1")).strip().lower()
-    if suite not in ("bh_basin_1", "fixed_mass"):
+    if suite not in ("bh_basin_1", "fixed_mass", "plunging_orbits"):
         raise ValueError(f"Unknown DETERMINISTIC_SUITE={suite!r}")
     return suite
 
@@ -185,7 +188,15 @@ def _output_path(config):
 
     os.makedirs(output_dir, exist_ok=True)
 
-    name = FIXED_MASS_CSV_NAME if _suite_name(config) == "fixed_mass" else OUTPUT_CSV_NAME
+    suite = _suite_name(config)
+    if suite == "plunging_orbits":
+        scale = float(config.get("ORBIT_INNER_RMIN_SCALE", 1.0))
+        if scale not in (1.0, 0.1, 0.01):
+            raise ValueError("Invalid plunging-orbit radius scale")
+        scale_tag = {1.0: "1", 0.1: "0p1", 0.01: "0p01"}[scale]
+        name = f"{PLUNGING_CSV_STEM}_{scale_tag}.csv"
+    else:
+        name = FIXED_MASS_CSV_NAME if suite == "fixed_mass" else OUTPUT_CSV_NAME
     return os.path.join(output_dir, name)
 
 
@@ -196,6 +207,8 @@ def _output_path(config):
 def generate_theta_set(config=None):
     if _suite_name(config) == "fixed_mass":
         return _generate_fixed_mass_set(config)
+    if _suite_name(config) == "plunging_orbits":
+        return _generate_plunging_set(config)
 
     models = []
     model_id = 1
@@ -355,6 +368,21 @@ def _generate_fixed_mass_set(config):
         raise RuntimeError("Fixed-mass suite generation failed")
     _fixed_mass_preflight(config, models)
     print(f"[DETERMINISTIC GRID] suite=fixed_mass models={len(models)} halo_only={sum(m['MBH'] == 0.0 for m in models)} radius_pc={r} mass_msun={FIXED_MASS_MSUN}", flush=True)
+    return models
+
+
+def _generate_plunging_set(config):
+    if str(config.get("GALAXY", "")).lower() != "draco":
+        raise ValueError("The Production6 plunging-orbit suite is Draco-specific")
+    scale = float(config.get("ORBIT_INNER_RMIN_SCALE", 1.0))
+    if scale not in (1.0, 0.1, 0.01):
+        raise ValueError("Invalid plunging-orbit radius scale")
+    r = FIXED_MASS_RADIUS_PC
+    rc = PLUNGING_RC_PC
+    v0 = float(np.sqrt(G_PC_KMS2_MSUN * FIXED_MASS_MSUN * (rc**2 + r**2) / r**3))
+    models = [{"model_id": i, "v0": v0, "r_c": rc, "MBH": float(mbh), "ML": PLUNGING_ML} for i, mbh in enumerate(FIXED_MASS_MBH_VALUES, 1)]
+    _fixed_mass_preflight(config, models)
+    print(f"[DETERMINISTIC GRID] suite=plunging_orbits models={len(models)} radius_scale={scale} v0={v0} rc={rc} ML={PLUNGING_ML}", flush=True)
     return models
 
 
@@ -646,6 +674,9 @@ def run_deterministic(config, physics_engine):
                 "run_id": run_id,
                 "worker_id": worker_id,
             }
+
+            if _suite_name(config) == "plunging_orbits":
+                row["orbit_inner_rmin_scale"] = float(config["ORBIT_INNER_RMIN_SCALE"])
 
             # Preserve the remaining Julia diagnostics.
             #
