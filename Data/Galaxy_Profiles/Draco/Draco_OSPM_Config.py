@@ -12,14 +12,14 @@ if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-INITIAL_THETA = [35.87910717666423, 712.6, 1.0e6, 3.355077]
+INITIAL_THETA = [35.87910717666423, 712.6, 0.0, 3.355077]
 
 FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
 MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
 MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"draco_{MANUAL_RUN_ID}.csv"
 
 # CHANGE FOR NEW RUNS
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production8.csv"
+PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production8_halo_only.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -43,7 +43,7 @@ CONFIG = {
     "THETA_BOUNDS": [
         (0.0, 400.0),
         (5.0, 25000.0),
-        (0, 1e7),
+        (0.0, 0.0),
         (0.1, 6.0),
     ],
 
