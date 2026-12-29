@@ -1,16 +1,17 @@
-# Draco PM1 | Production 8 halo, light, LOSVD and orbit settings from OSPM 805f8b4.
-# In a dedicated Draco checkout, select one case below. Launch with bash utils/batch_start.
+# Draco | Production 8 with Vitral LOS membership, or the original PM1 search.
 from pathlib import Path
 import csv
 import os
 
-# ---- Science controls -------------------------------------------------------
+# Change only this flag to switch between the two runs.
+USE_VITRAL = True                # True = Vitral LOSVD only. False = PM1 with proper motions.
+LOCAL_DEBUG = False
+RUN_MODE = "ai"
+
+# PM1 settings are ignored when USE_VITRAL is True.
 PM_CASE = "free"                 # free, halo, bh5k, bh50k, bh250k, bh1m
 PM_REPLICA = 1                   # Increment for a fresh independent search.
 FULL_BUDGET = 500                # Total saved full evaluations per case, replica and worker.
-PROPER_MOTION_ENABLED = True
-LOCAL_DEBUG = False
-RUN_MODE = "ai"
 PM_REFIT_COMPONENT_TOL = 2.0e-4
 PM_REFIT_JOINT_TOL = 1.0e-5
 PM_REFIT_STABLE_ITERATIONS = 10
@@ -25,35 +26,20 @@ PM_CASES = {
     "bh250k": (2.5e5, 2.5e5, 2.5e5),
     "bh1m":   (1.0e6, 1.0e6, 1.0e6),
 }
-if PM_CASE not in PM_CASES:
-    raise ValueError(f"Unknown PM_CASE {PM_CASE!r}. Choose from {tuple(PM_CASES)}")
-if type(PM_REPLICA) is not int or PM_REPLICA < 1 or type(FULL_BUDGET) is not int or FULL_BUDGET < 1:
-    raise ValueError("PM_REPLICA and FULL_BUDGET must be positive integers")
-MBH_MIN, MBH_MAX, MBH_START = PM_CASES[PM_CASE]
+
+if type(USE_VITRAL) is not bool:
+    raise ValueError("USE_VITRAL must be True or False")
+
+PROPER_MOTION_ENABLED = not USE_VITRAL
 OPTIMIZATION_TARGET = "joint" if PROPER_MOTION_ENABLED and RUN_MODE == "ai" else "losvd"
 PROPER_MOTION_MODE = "diagnostic" if PROPER_MOTION_ENABLED else "off"
-
-DETERMINISTIC_SUITE = "fixed_mass"
 PROFILE_ROOT = Path(__file__).resolve().parent
 if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
-KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
 
-PM_PREPARED_ROOT = PROFILE_ROOT / "proper_motion" / "prepared"
-
-INITIAL_THETA = [35.87910717666423, 712.6, MBH_START, 3.355077]
-FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
-
-# One file per case and replica. Existing array launchers also get one file per worker.
-# The controller adds SLURM_ARRAY_TASK_ID to RANDOM_SEED itself.
+# Each Slurm array worker writes its own CSV. The controller offsets the seed by worker ID.
 _WORKER = os.environ.get("SLURM_ARRAY_TASK_ID")
 _WORKER_TAG = "" if _WORKER is None else f"_a{int(_WORKER)}"
-_RANK_TAG = (f"c{PM_REFIT_COMPONENT_TOL:g}_j{PM_REFIT_JOINT_TOL:g}_w{PM_REFIT_STABLE_ITERATIONS}_rank_joint"
-             if OPTIMIZATION_TARGET == "joint" else "off_rank_losvd")
-_RUN_TAG = f"draco_chi2_RoV_PM1_{PM_CASE}_r{PM_REPLICA:02d}{_WORKER_TAG}"
-PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / f"{_RUN_TAG}_{_RANK_TAG}.csv"
-MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
-MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"{_RUN_TAG}_fixed_{MANUAL_RUN_ID}_{_RANK_TAG}.csv"
 
 def _saved_full_models(path):
     """MAX_RUNS counts new full evaluations, including failed attempts. Ignore the seed row."""
@@ -61,14 +47,14 @@ def _saved_full_models(path):
         return 0
     with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
-        required = {"status", "proposal_id", "MBH", "optimization_target"} if PROPER_MOTION_ENABLED else {"status", "proposal_id", "MBH"}
+        required = {"status", "proposal_id", "MBH", "optimization_target"}
         if not required.issubset(reader.fieldnames or ()):
             raise ValueError(f"Incomplete PM1 deck header at {path}")
         seen = set()
         for row in reader:
             if None in row or None in row.values():
                 raise ValueError(f"Incomplete row in {path} at line {reader.line_num}")
-            if PROPER_MOTION_ENABLED and row["optimization_target"] != OPTIMIZATION_TARGET:
+            if row["optimization_target"] != OPTIMIZATION_TARGET:
                 raise ValueError(f"Unexpected ranking in {path}")
             if not MBH_MIN <= float(row["MBH"]) <= MBH_MAX:
                 raise ValueError(f"Unexpected MBH in {path}")
@@ -80,9 +66,48 @@ def _saved_full_models(path):
             seen.add(pid)
     return len(seen)
 
-SAVED_FULL = 0 if LOCAL_DEBUG else _saved_full_models(PRODUCTION_CSV_PATH)
-# Fresh launches share a seed across masses. On resume avoid replaying the initial draws.
-_RUN_SEED = (123456789 + 1000003 * (PM_REPLICA - 1) + 10007 * SAVED_FULL) % 4000000000
+if USE_VITRAL:
+    # Full Production 8 search. Keep the original seed policy and geometric aperture edges.
+    MBH_MIN, MBH_MAX, MBH_START = 0, 1e7, 1.0e6
+    MBH_ZERO_FRACTION = 0.0
+    MAX_RUNS = 300000
+    PLUNGING_RMIN_SCALE = os.environ.get("OSPM_DRACO_PLUNGING_RMIN_SCALE")
+    DETERMINISTIC_SUITE = "fixed_mass" if PLUNGING_RMIN_SCALE is None else "plunging_orbits"
+    ORBIT_INNER_RMIN_SCALE = 1.0 if PLUNGING_RMIN_SCALE is None else float(PLUNGING_RMIN_SCALE)
+    DATA_CSV = PROFILE_ROOT / "Draco_stars_p8_vitral.csv"
+    KINEMATIC_BINS_CSV = PROFILE_ROOT / "Draco_losvd_bins_geometric_p8_vitral.csv"
+    KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables_p8_vitral.csv"
+    _RUN_TAG = f"draco_chi2_RoV_production8_vitral{_WORKER_TAG}"
+    PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / f"{_RUN_TAG}.csv"
+else:
+    if PM_CASE not in PM_CASES:
+        raise ValueError(f"Unknown PM_CASE {PM_CASE!r}. Choose from {tuple(PM_CASES)}")
+    if type(PM_REPLICA) is not int or PM_REPLICA < 1 or type(FULL_BUDGET) is not int or FULL_BUDGET < 1:
+        raise ValueError("PM_REPLICA and FULL_BUDGET must be positive integers")
+    MBH_MIN, MBH_MAX, MBH_START = PM_CASES[PM_CASE]
+    MBH_ZERO_FRACTION = 0.10 if PM_CASE == "free" else 0.0
+    DETERMINISTIC_SUITE = "fixed_mass"
+    ORBIT_INNER_RMIN_SCALE = 1.0
+    DATA_CSV = PROFILE_ROOT / "Draco_stars.csv"
+    KINEMATIC_BINS_CSV = PROFILE_ROOT / "Draco_losvd_bins_geometric.csv"
+    KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
+    PM_PREPARED_ROOT = PROFILE_ROOT / "proper_motion" / "prepared"
+    _RANK_TAG = (f"c{PM_REFIT_COMPONENT_TOL:g}_j{PM_REFIT_JOINT_TOL:g}_w{PM_REFIT_STABLE_ITERATIONS}_rank_joint"
+                 if OPTIMIZATION_TARGET == "joint" else "off_rank_losvd")
+    _RUN_TAG = f"draco_chi2_RoV_PM1_{PM_CASE}_r{PM_REPLICA:02d}{_WORKER_TAG}"
+    PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / f"{_RUN_TAG}_{_RANK_TAG}.csv"
+    SAVED_FULL = 0 if LOCAL_DEBUG else _saved_full_models(PRODUCTION_CSV_PATH)
+    # Fresh launches share a seed across masses. On resume avoid replaying the initial draws.
+    _RUN_SEED = (123456789 + 1000003 * (PM_REPLICA - 1) + 10007 * SAVED_FULL) % 4000000000
+    MAX_RUNS = 1 if LOCAL_DEBUG else max(0, FULL_BUDGET - SAVED_FULL)
+
+INITIAL_THETA = [35.87910717666423, 712.6, MBH_START, 3.355077]
+FIXED_THETA = INITIAL_THETA.copy() if LOCAL_DEBUG else None
+MANUAL_RUN_ID = "_".join(str(float(x)) for x in INITIAL_THETA)
+if USE_VITRAL:
+    MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"{_RUN_TAG}_fixed_{MANUAL_RUN_ID}.csv"
+else:
+    MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"{_RUN_TAG}_fixed_{MANUAL_RUN_ID}_{_RANK_TAG}.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -97,7 +122,7 @@ CONFIG = {
     "FIXED_THETA": FIXED_THETA,
     "RUN_MODE" : RUN_MODE,
     "DETERMINISTIC_SUITE": DETERMINISTIC_SUITE,
-    "ORBIT_INNER_RMIN_SCALE": 1.0,
+    "ORBIT_INNER_RMIN_SCALE": ORBIT_INNER_RMIN_SCALE,
     "HALO_TYPE": "nonsingular_isothermal",
     "HALO_PARAMETERIZATION": "v0_rc",
     "PARAMETER_NAMES": ["v0", "r_c", "MBH", "ML"],
@@ -153,12 +178,6 @@ CONFIG = {
         "source": "Odenkirchen2001",
     },
     "DATA_PREP": {
-        "proper_motion": {
-            "format": "vitral_hst_relative",
-            "input_dat": str(PROFILE_ROOT / "proper_motion" / "Vitral2024" / "DRACO_STARS.dat"),
-            "bins_per_field": [4, 1],
-            "expected_counts": [49, 75, 101, 105, 34],
-        },
         "surface_brightness": {
             "input_csv": str(PROFILE_ROOT / "Draco_surface_brightness_source.csv"),
             "input_type": "surface_density_annuli",
@@ -190,18 +209,11 @@ CONFIG = {
     "DEC_COL": "dec",
     "VLOS_COL": "vlos",
     "SURFACE_BRIGHTNESS_CSV": str(PROFILE_ROOT / "Draco_surface_brightness.csv"),
-    "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Draco_losvd_bins_geometric.csv"),
-    "DATA_CSV": str(PROFILE_ROOT / "Draco_stars.csv"),
+    "KINEMATIC_BINS_CSV": str(KINEMATIC_BINS_CSV),
+    "DATA_CSV": str(DATA_CSV),
     "OPTIMIZATION_TARGET": OPTIMIZATION_TARGET,
     "PROPER_MOTION_ENABLED": PROPER_MOTION_ENABLED,
-    "PM_REFIT_COMPONENT_TOL": PM_REFIT_COMPONENT_TOL,
-    "PM_REFIT_JOINT_TOL": PM_REFIT_JOINT_TOL,
-    "PM_REFIT_STABLE_ITERATIONS": PM_REFIT_STABLE_ITERATIONS,
     "PROPER_MOTION_MODE": PROPER_MOTION_MODE,
-    "PROPER_MOTION_TARGET_MODE": "aperture_dispersion",
-    "PROPER_MOTION_STARS_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_stars_binned.csv"),
-    "PROPER_MOTION_APERTURES_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_apertures.csv"),
-    "PROPER_MOTION_TARGETS_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_aperture_targets.csv"),
     "LOSVD_TARGET_MODE": "resolved_stars",
     "LOSVD_FIT_STATISTIC": "legacy_chi2",
     "LOSVD_CONDITIONING": "none",
@@ -241,10 +253,9 @@ CONFIG = {
     "MAX_DISTANCE": 5e3,
     "POTENTIAL_EXTENT": 10.0,
     "MBH_LOG_FLOOR": 1.0e3,
-    "MBH_ZERO_FRACTION": 0.10 if PM_CASE == "free" else 0.0,
+    "MBH_ZERO_FRACTION": MBH_ZERO_FRACTION,
     "ALT_TRIGGER_DELTA_CHI2": -1.0,
-    "RANDOM_SEED": _RUN_SEED,
-    "MAX_RUNS": 1 if LOCAL_DEBUG else max(0, FULL_BUDGET - SAVED_FULL),
+    "MAX_RUNS": MAX_RUNS,
     "EXPLORE_FRACTION": 0.30,
     "BASIN_MIN_PASS": 5000,
     "BATCH_SIZE": 10,
@@ -258,8 +269,32 @@ CONFIG = {
     "CSV_PATH": str(MANUAL_CSV_PATH if LOCAL_DEBUG else PRODUCTION_CSV_PATH),
 }
 
+if not USE_VITRAL:
+    CONFIG["DATA_PREP"]["proper_motion"] = {
+        "format": "vitral_hst_relative",
+        "input_dat": str(PROFILE_ROOT / "proper_motion" / "Vitral2024" / "DRACO_STARS.dat"),
+        "bins_per_field": [4, 1],
+        "expected_counts": [49, 75, 101, 105, 34],
+    }
+    CONFIG.update({
+        "RANDOM_SEED": _RUN_SEED,
+        "PM_REFIT_COMPONENT_TOL": PM_REFIT_COMPONENT_TOL,
+        "PM_REFIT_JOINT_TOL": PM_REFIT_JOINT_TOL,
+        "PM_REFIT_STABLE_ITERATIONS": PM_REFIT_STABLE_ITERATIONS,
+        "PROPER_MOTION_TARGET_MODE": "aperture_dispersion",
+        "PROPER_MOTION_STARS_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_stars_binned.csv"),
+        "PROPER_MOTION_APERTURES_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_apertures.csv"),
+        "PROPER_MOTION_TARGETS_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_aperture_targets.csv"),
+    })
+
 if __name__ == "__main__":
-    print("Draco PM1", PM_CASE, "replica", PM_REPLICA, "saved", SAVED_FULL)
-    for key in ("RUN_MODE", "FIXED_THETA", "THETA_BOUNDS", "PROPER_MOTION_ENABLED", "OPTIMIZATION_TARGET",
-                "PM_REFIT_COMPONENT_TOL", "PM_REFIT_JOINT_TOL", "PM_REFIT_STABLE_ITERATIONS", "MAX_RUNS", "CSV_PATH"):
-        print(f"{key} = {CONFIG[key]}")
+    if USE_VITRAL:
+        print("Draco Vitral | Production 8 | LOSVD only")
+    else:
+        print("Draco PM1", PM_CASE, "replica", PM_REPLICA, "saved", SAVED_FULL)
+    for key in ("RUN_MODE", "INITIAL_THETA", "FIXED_THETA", "THETA_BOUNDS", "MBH_ZERO_FRACTION",
+                "PROPER_MOTION_ENABLED", "PROPER_MOTION_MODE", "OPTIMIZATION_TARGET", "DATA_CSV",
+                "KINEMATIC_BINS_CSV", "PM_REFIT_COMPONENT_TOL", "PM_REFIT_JOINT_TOL",
+                "PM_REFIT_STABLE_ITERATIONS", "MAX_RUNS", "CSV_PATH"):
+        if key in CONFIG:
+            print(f"{key} = {CONFIG[key]}")

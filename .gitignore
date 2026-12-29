@@ -2,6 +2,9 @@
 # Python cache files
 __pycache__/
 *.py[cod]
+# images
+*.png
+
 
 # Conda local package/cache folders
 .CondaPkg/
