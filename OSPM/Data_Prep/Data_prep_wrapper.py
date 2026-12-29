@@ -214,6 +214,7 @@ def validate_data_prep_config(cfg: dict):
         "losvd_bins": losvd_controls,
         "smoothing_target": data_prep["abel_smoothing_target"],
         "outer_transition_sigma": data_prep["abel_outer_transition_sigma"],
+        "outer_transition_end_pc": data_prep.get("abel_outer_transition_end_pc"),
         "outer_tail_points": data_prep["abel_outer_tail_points"],
     }
     missing_values = []
@@ -343,6 +344,7 @@ def build_commands(galaxy: str, cfg: dict, paths: dict[str, Path], contract: dic
                 "--n-grid", str(ABEL_N_GRID),
                 "--smoothing-target", f"{float(prep['smoothing_target']):.17g}",
                 "--outer-transition-sigma", f"{float(prep['outer_transition_sigma']):.17g}",
+                *(["--outer-transition-end-pc", str(prep["outer_transition_end_pc"])] if prep.get("outer_transition_end_pc") is not None else []),
                 "--outer-tail-points", str(int(prep["outer_tail_points"])),
             ],
         ),
@@ -426,6 +428,7 @@ def write_manifest(galaxy: str, paths: dict[str, Path], contract: dict, losvd: d
         f"Smoothing target:       {prep['smoothing_target']}",
         f"Outer transition sigma: {prep['outer_transition_sigma']}",
         f"Outer tail points:      {prep['outer_tail_points']}",
+        *([f"Modeled exterior transition end (pc): {prep['outer_transition_end_pc']}"] if prep.get("outer_transition_end_pc") is not None else []),
         f"Abel radial grid:       {ABEL_N_GRID}",
         "",
         "SHARED GRID DEFAULTS",

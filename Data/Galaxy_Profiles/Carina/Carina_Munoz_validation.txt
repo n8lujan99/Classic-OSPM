@@ -1,0 +1,48 @@
+ABEL DEPROJECTION
+-----------------
+observed radius range [pc]: 26.669628 -> 1066.351028
+deprojected radius range:   26.669628 -> 1202.000000
+Abel inner continuation:    none
+force inner continuation:   karl_powerlaw
+inner cslope:               -0.050198334573
+inner boundary nu [pc^-3]:  2.206615090321e-04
+inner reconstructed light:  17.831771473000
+inner light residual:       0.000000e+00
+smoothing target:           14.000000
+linear-space chi2:          13.877146
+log-space weighted chi2:    13.992579
+RMS residual [sigma]:       0.995603
+max |residual| [sigma]:     1.489080
+outer slope:                -4.255946 +/- 0.006926
+outer tail points:          3
+transition threshold:       5.000 sigma
+transition start [pc]:      1066.351028
+start-point significance:   14.539373 sigma
+Modeled exterior transition ends at 1202.000000 pc
+spline slope at transition: -5.289737
+minimum nu [stars pc^-3]:   8.095857769153e-08
+minimum dlnnu/dlnr:         -7.221296
+40-100 pc median slope:     -0.245516
+40-100 pc max slope:        -0.141832
+40-100 pc positive points:  0 / 61
+max Abel quadrature error:  8.824369e-13
+Plummer median rel error:   1.884375e-16
+Plummer max rel error:      5.739836e-16
+closure median rel error:   9.383876e-09
+closure max rel error:      1.606538e-05
+Abel support minimum [pc]:  26.669628
+first annulus outer [pc]:   40.177513
+first annulus raw light:    234.733801176259
+resolved annulus raw light: 216.902029703259
+unresolved center raw light: 17.831771473000
+unresolved center fraction: 0.075966
+
+OUTER OBSERVED RESIDUALS
+------------------------
+R=  1066.351 pc   residual= 1.094184 sigma
+
+Saved:
+1202-3/Carina_abel_deprojection.csv
+1202-3/Carina_abel_deprojection.png
+1202-3/Carina_abel_spline_derivative.png
+1202-3/Carina_abel_forward_closure.png

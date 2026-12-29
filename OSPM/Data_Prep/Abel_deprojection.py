@@ -296,11 +296,26 @@ def validate_abel_integral_with_plummer():
     return float(np.median(relative_error)), float(np.max(relative_error))
 
 
-def build_deprojection(R, Sigma, Sigma_err, n_grid=DEFAULT_N_GRID, smoothing_target=DEFAULT_SMOOTHING_TARGET, outer_tail_points=DEFAULT_OUTER_TAIL_POINTS, outer_transition_sigma=DEFAULT_OUTER_TRANSITION_SIGMA):
+def build_deprojection(R, Sigma, Sigma_err, n_grid=DEFAULT_N_GRID, smoothing_target=DEFAULT_SMOOTHING_TARGET, outer_tail_points=DEFAULT_OUTER_TAIL_POINTS, outer_transition_sigma=DEFAULT_OUTER_TRANSITION_SIGMA, outer_transition_end_pc=None):
     spline, sigma_logSigma, smoothing_target = fit_weighted_log_spline(R, Sigma, Sigma_err, smoothing_target=smoothing_target)
     outer_slope, outer_slope_err = fit_outer_powerlaw_slope(R, Sigma, Sigma_err, n_tail=outer_tail_points)
-    R_transition, transition_index, significance = choose_outer_transition_start(R, Sigma, Sigma_err, significance_threshold=outer_transition_sigma)
-    R_last = float(R[-1])
+    if outer_transition_end_pc is None:
+        R_transition, transition_index, significance = choose_outer_transition_start(R, Sigma, Sigma_err, significance_threshold=outer_transition_sigma)
+        R_last = float(R[-1])
+    else:
+        # Explicit exterior continuation. No extrapolated point enters the fit.
+        R_last = float(outer_transition_end_pc)
+        R_transition = float(R[-1])
+        transition_index = len(R) - 1
+        significance = np.asarray(Sigma, float) / np.asarray(Sigma_err, float)
+        if not np.isfinite(R_last) or R_last <= R_transition:
+            raise ValueError("Exterior transition must end beyond the last measured radius")
+        if not np.isfinite(outer_transition_sigma) or outer_transition_sigma <= 0 or not np.isfinite(significance[-1]) or significance[-1] < outer_transition_sigma:
+            raise ValueError("Exterior transition requires a secure final measurement")
+        if not np.isfinite(outer_slope) or outer_slope >= -2.0:
+            raise ValueError("Exterior power law must have finite integrated light (slope < -2)")
+        if not float(spline.derivative(1)(np.log(R_transition))) < 0.0:
+            raise ValueError("Exterior transition requires a decreasing endpoint")
     evaluate_profile, transition_slope, Sigma_last = build_outer_transition_evaluator(spline, R_transition, R_last, outer_slope)
     R_grid = np.geomspace(R[0], R_last, int(n_grid))
     Sigma_grid, dSigma_dR, dlogSigma_dlogR = evaluate_profile(R_grid)
@@ -321,7 +336,7 @@ def build_deprojection(R, Sigma, Sigma_err, n_grid=DEFAULT_N_GRID, smoothing_tar
         "outer_tail_points": int(outer_tail_points), "outer_transition_sigma": float(outer_transition_sigma),
         "R_transition": R_transition, "transition_index": transition_index, "transition_slope": transition_slope,
         "transition_significance": float(significance[transition_index]),
-        "next_significance": float(significance[transition_index + 1]), "R_last": R_last, "Sigma_last": Sigma_last,
+        "next_significance": float(significance[transition_index + 1]) if transition_index + 1 < len(R) else None, "R_last": R_last, "Sigma_last": Sigma_last,
         "flat_median_slope": float(np.median(dlognu_dlogr[flat])),
         "flat_min_slope": float(np.min(dlognu_dlogr[flat])),
         "flat_max_slope": float(np.max(dlognu_dlogr[flat])),
@@ -413,13 +428,14 @@ def build_parser():
     p.add_argument("--smoothing-target", type=float, default=DEFAULT_SMOOTHING_TARGET)
     p.add_argument("--outer-tail-points", type=int, default=DEFAULT_OUTER_TAIL_POINTS)
     p.add_argument("--outer-transition-sigma", type=float, default=DEFAULT_OUTER_TRANSITION_SIGMA)
+    p.add_argument("--outer-transition-end-pc", type=float, default=None, help="Opt in to a modeled tail beyond a secure last observation")
     return p
 
 def main():
     args = build_parser().parse_args()
     R, Sigma, Sigma_err = load_surface_brightness(args.surface_brightness, radius_col=args.radius_col, sigma_col=args.sigma_col, sigma_err_col=args.sigma_err_col)
     median_plummer_error, max_plummer_error = validate_abel_integral_with_plummer()
-    result = build_deprojection(R, Sigma, Sigma_err, n_grid=args.n_grid, smoothing_target=args.smoothing_target, outer_tail_points=args.outer_tail_points, outer_transition_sigma=args.outer_transition_sigma)
+    result = build_deprojection(R, Sigma, Sigma_err, n_grid=args.n_grid, smoothing_target=args.smoothing_target, outer_tail_points=args.outer_tail_points, outer_transition_sigma=args.outer_transition_sigma, outer_transition_end_pc=args.outer_transition_end_pc)
     first_annulus_outer_pc, first_annulus_raw_light, q_axis_ratio = load_unresolved_center_inputs(args.surface_brightness)
     unresolved_center = unresolved_center_light_budget(result["R_grid"], result["nu"], result["R_last"], result["Sigma_last"], result["outer_slope"], first_annulus_outer_pc, first_annulus_raw_light, q_axis_ratio)
     outputs = save_outputs(result, R, Sigma, Sigma_err, Path(args.outdir), unresolved_center, args.galaxy)
@@ -443,7 +459,10 @@ def main():
     print(f"transition threshold:       {result['outer_transition_sigma']:.3f} sigma")
     print(f"transition start [pc]:      {result['R_transition']:.6f}")
     print(f"start-point significance:   {result['transition_significance']:.6f} sigma")
-    print(f"next-point significance:    {result['next_significance']:.6f} sigma")
+    if result["next_significance"] is None:
+        print(f"Modeled exterior transition ends at {result['R_last']:.6f} pc")
+    else:
+        print(f"next-point significance:    {result['next_significance']:.6f} sigma")
     print(f"spline slope at transition: {result['transition_slope']:.6f}")
     print(f"minimum nu [stars pc^-3]:   {np.min(result['nu']):.12e}")
     print(f"minimum dlnnu/dlnr:         {np.min(result['dlognu_dlogr']):.6f}")
