@@ -19,6 +19,15 @@ OSPM-NOTES/
 Data/Galaxy_Profiles/*/default/archive/
 logs/*
 
+# Local Carina stuff not needed on cluster
+Data/Galaxy_Profiles/Carina/Carina_Fig10_circularized_rebin3.csv
+Data/Galaxy_Profiles/Carina/Carina_SB_rebin3.csv
+Data/Galaxy_Profiles/Carina/Carina_abel_deprojection.csv
+Data/Galaxy_Profiles/Carina/archive/Carina_OSPM_Config_pre_munoz.py
+Data/Galaxy_Profiles/Carina/default/
+Data/Galaxy_Profiles/Carina/modern sb used.pdf
+Data/Galaxy_Profiles/Carina/xar/
+
 # Local Draco diagnostic figures
 Data/Galaxy_Profiles/Draco/draco_dwarf_galaxy_scale_inset_sigma_global.png
 Data/Galaxy_Profiles/Draco/draco_dwarf_galaxy_scale_inset_sigma_measured.png
