@@ -461,7 +461,7 @@ end
 function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light_target::Vector{Float64}, light_sigma::Vector{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64};
     Nspatial::Int, Nvbin::Int, alphat::Float64=DEFAULT_ALPHAT, light_rel_tol::Float64=DEFAULT_LIGHT_REL_TOL, light_sigma_tol::Float64=2.0, delta_chi2_iter_tol::Float64=DEFAULT_DELTA_CHI2_ITER_TOL, wphase=nothing,
     maxiter::Int=DEFAULT_MAXITER, seed::UInt=UInt(0), entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, apfac::Float64=DEFAULT_APFAC, return_diag::Bool=false, rcond_every::Int=250,
-    rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, require_total_normalization::Bool=true, alpha_schedule=nothing, reuse_spear_workspace::Bool=true)
+    rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, require_total_normalization::Bool=true, alpha_schedule=nothing, reuse_spear_workspace::Bool=true, pm_fit=nothing, pm_rank_control::Bool=false, pm_initial_weights=nothing, pm_refit_window=nothing)
 
     Nlight, Norbit = size(A_light)
     Nlosvd, Norbit2 = size(A_losvd)
@@ -477,16 +477,41 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
     light_sigma_diagnostics(w) = _tracer_sigma_diagnostics(A_light * w, light_target, light_sigma)
     wp = _prepare_wphase(wphase, Norbit; require_paired=true, pair_rtol=1.0e-12)
     wphase_diag = wphase_diagnostics(wp; paired=true)
-    w = fill(1.0 / Norbit, Norbit)
+    if pm_initial_weights === nothing
+        w = fill(1.0 / Norbit, Norbit)
+    else
+        pm_fit !== nothing || error("Initial PM weights require a joint solve")
+        length(pm_initial_weights) == Norbit || error("PM seed orbit count mismatch")
+        all(x -> isfinite(x) && x >= DEFAULT_FILTER_TINY, pm_initial_weights) || error("Invalid PM seed weights")
+        w = copy(pm_initial_weights)
+    end
 
     enforce_normalization = require_total_normalization && !_expanded_light_implies_normalization(A_light, light_target)
     Cm = build_expanded_Cm_with_losvd_slack(A_light, A_losvd; enforce_normalization=enforce_normalization)
-    weighted_workspace = reuse_spear_workspace ? similar(Cm) : nothing
+    # Only _pm_fit_data in joint mode supplies a compact PMFitData.
+    step_Cm = pm_fit === nothing ? Cm : _pm_expand_spear(Cm, pm_fit, Norbit)
+    weighted_workspace = reuse_spear_workspace ? similar(step_Cm) : nothing
     target_base = build_expanded_target(light_target, losvd_target; enforce_normalization=enforce_normalization)
     w_all = build_expanded_weights_initial(w, A_losvd, losvd_target)
     initial_losvd = losvd_chi2_state(A_losvd, w, losvd_target, losvd_sigma, Nspatial, Nvbin)
 
-    previous_chi2_losvd = initial_losvd.chi_total
+    if pm_initial_weights !== nothing
+        # Recompute LOSVD slack with the seed's actual velocity-window fractions.
+        w_all[Norbit+1:end] .= initial_losvd.residual
+    end
+    previous_chi2 = initial_losvd.chi_total
+    previous_los = previous_chi2
+    previous_pm = 0.0
+    stable_count = 0
+    if pm_refit_window !== nothing
+        pm_fit !== nothing && pm_initial_weights !== nothing || error("PM window requires a seeded refit")
+        isfinite(pm_refit_window.component) && pm_refit_window.component > 0 && 1 <= pm_refit_window.count <= maxiter || error("Invalid PM refit window")
+    end
+    if pm_fit !== nothing
+        isfinite(alphat) && alphat > 0.0 || error("Joint PM requires positive alpha")
+        previous_pm = _pm_chi2_state(pm_fit, w).chi2_pm_total
+        previous_chi2 += previous_pm
+    end
     delta_chi2_iteration = Inf
     delta_chi2_iteration_step_normalized = Inf
 
@@ -526,11 +551,15 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
         alpha_current = alphas[alpha_stage]
         compute_rcond = iter == 1 || iter == maxiter || iter % rcond_every == 0
         w_all_new, step_ok, sdiag = spear_step_light_losvd(
-            w_all, Norbit, Cm, target_base, A_losvd, losvd_target, losvd_sigma, wp;
+            w_all, Norbit, step_Cm, target_base, A_losvd, losvd_target, losvd_sigma, wp;
             Nlight=Nlight, Nspatial=Nspatial, Nvbin=Nvbin, alphat=alpha_current, apfac=apfac,
             entropy_floor=entropy_floor, compute_rcond=compute_rcond, rcond_warn=rcond_warn,
             print_consistency=(iter == 1), active_bound=active_bound,
-            max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol, weighted_workspace=weighted_workspace)
+            max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol, weighted_workspace=weighted_workspace, pm_fit=pm_fit)
+        if pm_rank_control && pm_fit === nothing && iter in (750, 812, 852)
+            println("[PM CONTROL] entering_iteration=", iter, " direction_defect_L1=", norm(Cm*sdiag.dw .- sdiag.delY, 1), " rhs_L1=", norm(sdiag.delY, 1))
+            _pm_control_snapshot(Cm, target_base, w_all, Norbit, entropy_floor, Nlight, Nspatial*Nvbin)
+        end
         last_diag = sdiag
         iter == 1 && (raw_spear_diag = sdiag.raw_spear_diag)
         isfinite(sdiag.rcond_est) && (last_rcond_est = sdiag.rcond_est)
@@ -551,10 +580,13 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
         slack_current = Vector{Float64}(@view w_all[(Norbit + 1):end])
         losvd_state = losvd_chi2_state(A_losvd, w_current, losvd_target, losvd_sigma, Nspatial, Nvbin)
         chi2_losvd_current = losvd_state.chi_total
-        delta_chi2_iteration = abs(chi2_losvd_current - previous_chi2_losvd)
+        chi2_current = pm_fit === nothing ? chi2_losvd_current : chi2_losvd_current + sdiag.chi2_pm_total
+        delta_chi2_iteration = abs(chi2_current - previous_chi2)
 
         step_scale = isfinite(sdiag.stepfac) && sdiag.stepfac > 0.0 ? sdiag.stepfac : apfac
         delta_chi2_iteration_step_normalized = delta_chi2_iteration / step_scale
+        # Backtracking alone must not satisfy the full requested step tolerance.
+        delta_ok = delta_chi2_iteration <= delta_chi2_iter_tol && (pm_fit === nothing || delta_chi2_iteration <= delta_chi2_iter_tol * min(1.0, step_scale / apfac))
 
         max_light_relative_residual_value = max_light_relative_residual(A_light, w_current, light_target)
         light_sigma_diag = light_sigma_diagnostics(w_current)
@@ -566,6 +598,18 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
         slack_scale = max(1.0, norm(slack_current), norm(losvd_state.residual))
         slack_consistent = slack_residual_l2 <= light_rel_tol * slack_scale
         normalized = !require_total_normalization || abs(sum(w_current) - 1.0) <= light_rel_tol
+
+        if pm_refit_window !== nothing
+            dlos = abs(chi2_losvd_current - previous_los)
+            dpm = abs(sdiag.chi2_pm_total - previous_pm)
+            previous_los = chi2_losvd_current
+            previous_pm = sdiag.chi2_pm_total
+            component_limit = pm_refit_window.component * min(1.0, step_scale / apfac)
+            eligible = light_constraint_ok && slack_consistent && normalized && delta_ok && isfinite(sdiag.stepfac) && sdiag.stepfac > 0 && sdiag.pm_backtracks == 0 && max(dlos, dpm) <= component_limit
+            stable_count = eligible ? stable_count + 1 : 0
+            delta_ok = stable_count >= pm_refit_window.count
+            delta_ok && println("[PM REFIT STABLE] iteration=", iter, " count=", stable_count, " dlos=", dlos, " dpm=", dpm, " djoint=", delta_chi2_iteration)
+        end
 
         println("[WEIGHT PROGRESS] iteration=", iter,
             " active_passes=", sdiag.active_passes,
@@ -587,18 +631,19 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
             " delta_chi2=", delta_chi2_iteration,
             " delta_chi2_step_normalized=", delta_chi2_iteration_step_normalized)
 
+        pm_fit !== nothing && println("[PM WEIGHT PROGRESS] iteration=", iter, " chi2_pm_total=", sdiag.chi2_pm_total, " chi2_joint=", chi2_current, " backtracks=", sdiag.pm_backtracks)
         tracer_diag_due = iter == 1 || iter % 100 == 0 || iter == maxiter ||
-            (light_constraint_ok && slack_consistent && normalized && delta_chi2_iteration <= delta_chi2_iter_tol)
+            (light_constraint_ok && slack_consistent && normalized && delta_ok)
         if tracer_diag_due
             _print_tracer_iteration_diagnostics(A_light, w_current, light_target, light_sigma; iteration=iter, top_n=5)
         end
 
-        if light_constraint_ok && slack_consistent && normalized && delta_chi2_iteration <= delta_chi2_iter_tol
+        if light_constraint_ok && slack_consistent && normalized && delta_ok
             push!(alpha_completed, alpha_current)
             push!(alpha_stage_iterations, iter - stage_first_iter + 1)
 
             if length(alphas) > 1
-                println("[ALPHA STAGE COMPLETE] stage=", alpha_stage, "/", length(alphas), " alpha=", alpha_current, " iteration=", iter, " chi2=", chi2_losvd_current, " light_error=", max_light_relative_residual_value)
+                println("[ALPHA STAGE COMPLETE] stage=", alpha_stage, "/", length(alphas), " alpha=", alpha_current, " iteration=", iter, " chi2=", chi2_current, " light_error=", max_light_relative_residual_value)
             end
 
             if alpha_stage < length(alphas)
@@ -608,9 +653,10 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
                     break
                 end
 
+                stable_count = 0
                 alpha_stage += 1
                 stage_first_iter = iter + 1
-                previous_chi2_losvd = chi2_losvd_current
+                previous_chi2 = chi2_current
 
                 println("[ALPHA CONTINUATION] next_alpha=", alphas[alpha_stage])
 
@@ -621,10 +667,11 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
             break
         end
 
-        chi_scale = max(1.0, abs(previous_chi2_losvd), abs(chi2_losvd_current))
+        chi_scale = max(1.0, abs(previous_chi2), abs(chi2_current))
         chi_stationary_tol = 100.0 * eps(Float64) * chi_scale
         stationary = !active_changed && state_change <= state_tol && delta_chi2_iteration <= chi_stationary_tol
-        if stationary
+        # A feasible stationary iterate can still be accumulating its required window.
+        if stationary && stable_count == 0
             failure_reason = sdiag.active_set_stabilized ? :stationary_constraints_unsatisfied :
                 (sdiag.active_set_failure_reason === :none ? :stationary_active_set : sdiag.active_set_failure_reason)
             println("[WEIGHT STATIONARY] iteration=", iter,
@@ -639,7 +686,7 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
             break
         end
 
-        previous_chi2_losvd = chi2_losvd_current
+        previous_chi2 = chi2_current
     end
 
     w = Vector{Float64}(@view w_all[1:Norbit])
@@ -666,7 +713,14 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
     constraint_l2 = finite_state ? norm(final_target .- Cm * w_all) : Inf
     constraint_ok = light_constraint_ok && slack_consistent && normalized
     delta_chi2_ok = isfinite(delta_chi2_iteration) && delta_chi2_iteration <= delta_chi2_iter_tol
+    if pm_fit !== nothing && last_diag !== nothing
+        delta_chi2_ok &= delta_chi2_iteration <= delta_chi2_iter_tol * min(1.0, last_diag.stepfac / apfac)
+    end
     solver_converged = ok && converged && constraint_ok && delta_chi2_ok
+    if pm_rank_control && pm_fit === nothing && finite_state
+        println("[PM CONTROL] final_iteration=", iterations, " converged=", solver_converged)
+        _pm_control_snapshot(Cm, target_base, w_all, Norbit, entropy_floor, Nlight, Nspatial*Nvbin)
+    end
 
     if ok && !light_constraint_ok
         failure_reason = :light_constraint_failed
@@ -748,14 +802,206 @@ function solve_weights(A_light::Matrix{Float64}, A_losvd::Matrix{Float64}, light
             raw_spear_system_relative_residual=raw_spear_diag === nothing ? NaN : raw_spear_diag.spear_system_relative_residual,
         )
 
+        if pm_fit !== nothing
+            pm = finite_state ? _pm_chi2_state(pm_fit, w) : nothing
+            radial = pm === nothing ? Inf : pm.chi2_pm_radial
+            tangential = pm === nothing ? Inf : pm.chi2_pm_tangential
+            total = radial + tangential
+            joint = chi2_losvd + total
+            diag = merge(diag, (chi=joint, chi2_losvd=chi2_losvd, chi2_pm_radial=radial, chi2_pm_tangential=tangential, chi2_pm_total=total, chi2_joint=joint, profit=ent-alpha_current*joint, pm_penalty=alpha_current*total))
+        end
         return w, solver_converged, diag
     end
 
     return w, solver_converged
 end
 
-function spear_step_light_losvd(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target_base::Vector{Float64}, A_losvd::Matrix{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64}, wphase_orbit::Vector{Float64}; Nlight::Int, Nspatial::Int, Nvbin::Int, alphat::Float64=DEFAULT_ALPHAT, apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, print_consistency::Bool=false, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing)
+# Extra rows and unit-error slack columns exist only during a joint solve.
+function _pm_expand_spear(Cm::Matrix{Float64}, pm_fit, Norbit::Int)
+    pm_fit isa PMFitData || error("Expected compact joint PM data")
+    size(pm_fit.moments, 3) == Norbit || error("PM orbit count mismatch")
+    rows, cols = size(Cm)
+    k = length(pm_fit.observed)
+    k > 0 || error("Joint PM requires observations")
+    expanded = zeros(Float64, rows+k, cols+k)
+    expanded[1:rows, 1:cols] .= Cm
+    for i in 1:k
+        expanded[rows+i, cols+i] = 1.0
+    end
+    return expanded
+end
+
+# Temporary diagnostic-mode control. Use copies of the pre-update weights.
+function _pm_control_snapshot(Cm, target, state, n, entropy_floor, nl, nv)
+    w = state[1:n]
+    _pm_trace_light_rank(Cm, target, w, -1.0 ./ w, entropy_floor, nl, nv, size(Cm,1))
+    nl >= 82 || return nothing
+    size(Cm,1) == nl+nv+1 || return nothing
+    A = view(Cm, 1:nl, 1:n)
+    outside = vec(Cm[end,1:n]) .- vec(sum(A, dims=1))
+    cell = view(A, 82, :)
+    ids = findall(x -> x > 1.0e-12, cell)
+    isempty(ids) && return nothing
+    ratio = outside[ids] ./ cell[ids]
+    model_cell = dot(cell, w)
+    println("[PM CONTROL CELL82] target=", target[82], " model=", model_cell, " min_ratio=", minimum(ratio), " max_ratio=", maximum(ratio), " covering_columns=", length(ids), " columns_with_negligible_gap=", count(j -> abs(outside[j]) <= 1.0e-12, ids), " total_gap=", dot(outside,w), " gap_from_covering=", dot(outside[ids],w[ids]))
+end
+
+function _pm_trace_light_rank(Cm, target, w, ddS, entropy_floor, nl, nv, nr)
+    n = length(w)
+    has_norm = nr == nl + nv + 1
+    nr == nl + nv || has_norm || error("Unexpected PM base row layout")
+    rows = has_norm ? vcat(collect(1:nl), nr) : collect(1:nl)
+    A = Cm[rows, 1:n]
+    b = target[rows]
+    r = b .- A*w
+    scales = [inv(sqrt(-_spear_safe_ddS(ddS[j]; floor=entropy_floor))) for j in 1:n]
+    println("[PM LIGHT LAYOUT] light=", nl, " normalization=", has_norm, " orbits=", n, " target_sum=", sum(view(b, 1:nl)), " residual_L1=", norm(r, 1))
+    for weighted in (false, true)
+        B = Matrix(transpose(A))
+        weighted && (B .*= scales)
+        F = svd!(B; full=false)
+        threshold = max(size(B)...)*eps(Float64)*F.S[1]
+        v = Vector{Float64}(F.Vt[end,:])
+        has_norm && v[end] < 0 && (v .*= -1.0)
+        c = transpose(A)*v
+        println("[PM LIGHT RANK] weighted=", weighted, " rows=", length(rows), " rank=", count(x -> x > threshold, F.S), " min_sigma=", F.S[end], " next_sigma=", F.S[end-1], " cutoff=", threshold, " physical_norm=", norm(c), " rhs_projection=", dot(v,r), " target_projection=", dot(v,b))
+        if weighted
+            order = sortperm(abs.(v[1:nl]); rev=true)
+            top = order[1:min(nl,6)]
+            println("[PM LIGHT MODE] rows=", top, " coefficients=", v[top], " light_min=", minimum(view(v,1:nl)), " light_max=", maximum(view(v,1:nl)), " norm_coeff=", has_norm ? v[end] : NaN, " alignment=", has_norm ? abs(v[end]-sum(view(v,1:nl)))/sqrt(length(v)) : NaN)
+            if norm(c) > 0.0
+                ids = sortperm(abs.(c); rev=true)
+                stop = searchsortedfirst(cumsum(abs2.(c[ids])), 0.99*sum(abs2,c))
+                group = ids[1:min(stop,n)]
+                println("[PM LIGHT SUPPORT] columns_99pct=", length(group), " at_floor=", count(j -> w[j] <= DEFAULT_FILTER_TINY, group), " max_weight=", maximum(w[group]), " total_weight=", sum(w[group]), " weighted_norm=", norm(scales .* c))
+            end
+        end
+    end
+    if has_norm
+        gap = vec(sum(view(A,1:nl,:), dims=1)) .- view(A,length(rows),:)
+        gap_target = sum(view(b,1:nl))-b[end]
+        println("[PM LIGHT SUM] min_gap=", minimum(gap), " max_gap=", maximum(gap), " target_gap=", gap_target, " model_gap=", dot(gap,w), " norm_residual=", r[end], " combined_residual=", sum(view(r,1:nl))-r[end])
+    end
+end
+
+# Joint PM only. Solve the same equality-constrained quadratic step with B'P=QR,
+# B=C*D, D=(-H)^(-1/2). Do not form the direction by subtracting large dual terms.
+function _pm_qr_direction(Cm, delY, dS, ddS, entropy_floor, limit)
+    m, n = size(Cm)
+    if m > n
+        println("[PM QR GUARD] reason=shape rows=", m, " cols=", n)
+        return nothing
+    end
+    scale = [inv(sqrt(-_spear_safe_ddS(v; floor=entropy_floor))) for v in ddS]
+    Btr = Matrix(transpose(Cm))
+    Btr .*= scale
+    F = qr!(Btr, LinearAlgebra.ColumnNorm())
+    R = UpperTriangular(F.R)
+    piv = F.p
+    pivots = [abs(R[j,j]) for j in 1:m]
+    cutoff = max(m,n)*eps(Float64)*maximum(pivots)
+    weak = piv[argmin(pivots)]
+    if !(minimum(pivots) > cutoff)
+        println("[PM QR GUARD] reason=pivot rows=", m, " cols=", n, " row=", weak, " min=", minimum(pivots), " max=", maximum(pivots), " cutoff=", cutoff, " below=", count(v -> v <= cutoff, pivots), " row_rhs=", delY[weak])
+        # Diagnostics only. The original rejection stands regardless of these results.
+        try
+            mat = Matrix(R)
+            S = svd(mat)
+            threshold = max(m,n)*eps(Float64)*S.S[1]
+            keep = S.S .> threshold
+            coeff = S.Vt * delY[piv]
+            dropped = S.Vt[.!keep,:]' * coeff[.!keep]
+            println("[PM QR SPECTRUM] rank=", count(keep), " sigma_min=", S.S[end], " sigma_max=", S.S[1], " cutoff=", threshold, " rhs_unresolved_L1=", norm(dropped, 1), " rhs_L1=", norm(delY, 1), " limit=", limit)
+            # B'P=QR. Unit column norms of R equilibrate the corresponding equality rows.
+            norms = [norm(view(mat, :, j)) for j in 1:m]
+            if all(v -> isfinite(v) && v > 0.0, norms)
+                E = qr(mat ./ transpose(norms), LinearAlgebra.ColumnNorm())
+                T = UpperTriangular(E.R)
+                ep = [abs(T[j,j]) for j in 1:m]
+                ec = max(m,n)*eps(Float64)*maximum(ep)
+                println("[PM QR SCALED] row_norm=", norms[argmin(pivots)], " min=", minimum(ep), " cutoff=", ec, " below=", count(v -> v <= ec, ep))
+                if minimum(ep) > ec
+                    ztest = Vector{Float64}(adjoint(F.Q) * (scale .* dS))
+                    y0 = adjoint(E.Q) * ztest[1:m]
+                    y = transpose(T) \ (delY[piv] ./ norms)[E.p]
+                    dual = (T \ (y0 .- y)) ./ norms[E.p]
+                    ztest[1:m] .= E.Q * y
+                    test = scale .* (F.Q * ztest)
+                    println("[PM QR SHADOW] defect=", norm(Cm*test .- delY, 1), " limit=", limit, " max_lambda=", maximum(abs, dual), " max_dw=", maximum(abs, test))
+                end
+            else
+                println("[PM QR SCALED] zero_or_nonfinite_row=true")
+            end
+        catch ex
+            ex isa InterruptException && rethrow()
+            println("[PM QR TRACE ERROR] ", sprint(showerror, ex))
+        end
+        return nothing
+    end
+    z = Vector{Float64}(adjoint(F.Q) * (scale .* dS))
+    fixed = transpose(R) \ delY[piv]
+    lambda = zeros(Float64, m)
+    lambda[piv] = R \ (z[1:m] .- fixed)
+    z[1:m] .= fixed
+    dw = scale .* (F.Q * z)
+    if !(all(isfinite, dw) && all(isfinite, lambda))
+        println("[PM QR GUARD] reason=nonfinite bad_dw=", count(v -> !isfinite(v), dw), " bad_lambda=", count(v -> !isfinite(v), lambda))
+        return nothing
+    end
+    defect = norm(Cm*dw .- delY, 1)
+    if !(defect <= limit)
+        println("[PM QR GUARD] reason=qr_residual qr_defect=", defect, " limit=", limit, " worst_row=", argmax(abs.(Cm*dw .- delY)), " min_pivot=", minimum(pivots), " cutoff=", cutoff)
+        return nothing
+    end
+    return (dw=dw, lambda=lambda, defect=defect)
+end
+
+# Evaluate actual dispersions after the weight floor. The equality penalty allows
+# an initially infeasible orbit library to move toward the light constraints.
+function _pm_accept_spear(update, state, n, nlight, Cm, target, data, current_los, current_pm, alpha, phase, A, obs, sigma, nb, nv)
+    base_rows = length(target) - length(data.observed)
+    base_cols = n + length(obs)
+    C = view(Cm, 1:base_rows, 1:base_cols)
+    penalty = max(1.0, 2.0 * norm(view(update.lambda, 1:base_rows), Inf))
+    # Match the trial evaluation, including its matrix shape and LOS window residuals.
+    initial = target[1:base_rows] .- C * view(state, 1:base_cols)
+    initial[nlight+1:nlight+length(obs)] .= current_los.residual .- view(state, n+1:base_cols)
+    profit = entropy_value(state[1:n], phase) - alpha * (current_los.chi_total + current_pm.chi2_pm_total)
+    baseline = profit - penalty * norm(initial, 1)
+    isfinite(baseline) || error("Invalid initial joint merit")
+    for halves in 0:24
+        step = ldexp(update.requested_step, -halves)
+        raw = state .+ step .* update.dw
+        trial = copy(raw)
+        weights = view(trial, 1:n)
+        weights .= max.(weights, DEFAULT_FILTER_TINY)
+        w = Vector{Float64}(weights)
+        los = losvd_chi2_state(A, w, obs, sigma, nb, nv)
+        pm = _pm_chi2_state(data, w)
+        exact = entropy_value(w, phase) - alpha * (los.chi_total + pm.chi2_pm_total)
+        mismatch = target[1:base_rows] .- C * view(trial, 1:base_cols)
+        linear_error = norm((1.0-step).*view(update.delY, 1:base_rows) .- mismatch)
+        # The LOSVD window fraction can change with the proposed orbit mix.
+        mismatch[nlight+1:nlight+length(obs)] .= los.residual .- view(trial, n+1:base_cols)
+        merit = exact - penalty * norm(mismatch, 1)
+        isfinite(merit) && merit >= baseline - 64.0*eps(Float64)*max(1.0, abs(baseline)) || continue
+        trial[base_cols+1:end] .= pm.residuals
+        minw, idx = findmin(weights)
+        correction = view(trial, 1:n) .- view(raw, 1:n)
+        nf = count(>(0.0), correction)
+        atfloor = count(<=(DEFAULT_FILTER_TINY), weights)
+        info = merge(update, (w=trial, stepfac=step, step_limited=halves > 0, chi2_pm_total=pm.chi2_pm_total, pm_backtracks=halves, min_updated_orbit_weight=minw, min_updated_orbit_idx=idx, n_projected_to_floor=nf, n_at_floor=atfloor, n_at_floor_after=atfloor, projection_correction_l1=norm(correction, 1), projection_correction_l2=norm(correction), weight_moved_to_floor=norm(correction, 1), post_step_constraint_l2=norm(mismatch), linearized_constraint_error_l2=linear_error))
+        return info, true
+    end
+    return merge(update, (w=state, stepfac=0.0, step_limited=true, pm_backtracks=24)), false
+end
+
+function spear_step_light_losvd(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target_base::Vector{Float64}, A_losvd::Matrix{Float64}, losvd_target::Vector{Float64}, losvd_sigma::Vector{Float64}, wphase_orbit::Vector{Float64}; Nlight::Int, Nspatial::Int, Nvbin::Int, alphat::Float64=DEFAULT_ALPHAT, apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, print_consistency::Bool=false, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing, pm_fit=nothing)
     Narr, nvar = size(Cm)
+    npm = pm_fit === nothing ? 0 : length(pm_fit.observed)
+    Narr -= npm
+    nvar -= npm
     Nlosvd, Norbit2 = size(A_losvd)
 
     Norbit2 == Norbit || error("A_losvd orbit count does not match Norbit")
@@ -770,15 +1016,41 @@ function spear_step_light_losvd(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{
     entropy, chi_slack, dS, ddS = build_expanded_entropy_derivatives(w_all, Norbit, wphase_orbit, losvd_state.residual, losvd_state.effective_sigma; alphat=alphat, entropy_floor=entropy_floor)
     target = copy(target_base)
     target[(Nlight + 1):(Nlight + Nlosvd)] .= losvd_state.effective_target
-    raw_diag = print_consistency ? spear_consistency_diagnostic(w_all, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor) : nothing
-    update_diag = spear_update_expanded(w_all, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor, compute_rcond=compute_rcond, rcond_warn=rcond_warn, active_bound=active, max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol, weighted_workspace=weighted_workspace)
-    wnew = Vector{Float64}(update_diag.w)
+    step_state = w_all
+    if pm_fit !== nothing
+        pm = _pm_chi2_state(pm_fit, w_orbit; derivatives=true)
+        # -J*w_trial + slack = r - J*w. Rebuild at every accepted orbit vector.
+        Cm[Narr+1:end, 1:Norbit] .= .-pm.jacobian
+        append!(target, pm.residuals .- pm.jacobian * w_orbit)
+        step_state = vcat(w_all, pm.residuals)
+        append!(dS, (-2.0*alphat) .* pm.residuals)
+        append!(ddS, fill(-2.0*alphat, npm))
+        entropy -= alphat * pm.chi2_pm_total
+    end
+    raw_diag = print_consistency ? spear_consistency_diagnostic(step_state, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor) : nothing
+    update_diag = spear_update_expanded(step_state, Norbit, Cm, target, dS, ddS; apfac=apfac, entropy_floor=entropy_floor, compute_rcond=compute_rcond, rcond_warn=rcond_warn, active_bound=active, max_active_passes=max_active_passes, bound_kkt_tol=bound_kkt_tol, weighted_workspace=weighted_workspace, check_pm_direction=(pm_fit !== nothing))
+    if pm_fit !== nothing && update_diag === nothing
+        try
+            _pm_trace_light_rank(Cm, target, w_orbit, ddS, entropy_floor, Nlight, Nlosvd, Narr)
+        catch trace_error
+            trace_error isa InterruptException && rethrow()
+            println("[PM LIGHT ERROR] ", sprint(showerror, trace_error))
+        end
+        failed = (raw_spear_diag=raw_diag, rcond_est=NaN, active_bound=active, failure_reason=:pm_direction_unresolved, max_abs_dw=NaN, stepfac=0.0, active_passes=1)
+        return copy(w_all), false, failed
+    end
+    accepted = true
+    if pm_fit !== nothing
+        update_diag, accepted = _pm_accept_spear(update_diag, step_state, Norbit, Nlight, Cm, target, pm_fit, losvd_state, pm, alphat, wphase_orbit, A_losvd, losvd_target, losvd_sigma, Nspatial, Nvbin)
+    end
+    wnew = pm_fit === nothing ? Vector{Float64}(update_diag.w) : update_diag.w[1:nvar]
     finite_state = all(isfinite, wnew)
     positive_orbits = finite_state && all(>(0.0), @view wnew[1:Norbit])
     negative_orbits = finite_state ? count(x -> x <= 0.0, @view wnew[1:Norbit]) : 0
     active_set_ok = update_diag.active_set_stabilized
-    step_ok = finite_state && positive_orbits && active_set_ok
+    step_ok = finite_state && positive_orbits && active_set_ok && accepted
     failure_reason =
+        !accepted ? :pm_step_rejected :
         !finite_state ? :nonfinite_updated_state :
         !positive_orbits ? :negative_orbit_weights :
         !active_set_ok ? (update_diag.active_set_failure_reason === :none ? :active_set_failed : update_diag.active_set_failure_reason) :
@@ -875,7 +1147,7 @@ function build_expanded_entropy_derivatives(w_all::Vector{Float64}, Norbit::Int,
     return entropy, chi_slack, dS, ddS
 end
 
-function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target::Vector{Float64}, dS::Vector{Float64}, ddS::Vector{Float64}; apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, step_safety::Float64=DEFAULT_STEP_SAFETY, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing)
+function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{Float64}, target::Vector{Float64}, dS::Vector{Float64}, ddS::Vector{Float64}; apfac::Float64=DEFAULT_APFAC, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, step_safety::Float64=DEFAULT_STEP_SAFETY, compute_rcond::Bool=true, rcond_warn::Float64=DEFAULT_SPEAR_RCOND_WARN, active_bound=nothing, max_active_passes::Int=512, bound_kkt_tol::Float64=1.0e-10, weighted_workspace::Union{Nothing,Matrix{Float64}}=nothing, check_pm_direction::Bool=false)
     Narr, nvar = size(Cm)
     length(w_all) == nvar || error("w_all length must match Cm columns")
     0 < Norbit <= nvar || error("Norbit must be between 1 and length(w_all)")
@@ -895,6 +1167,20 @@ function spear_update_expanded(w_all::Vector{Float64}, Norbit::Int, Cm::Matrix{F
 
     lambda = _solve_spear_system(Am, rhs; factor_workspace=weighted_workspace)
     dw = spear_delta_w(Cm, lambda, dS, ddS; floor=entropy_floor)
+    if check_pm_direction
+        defect = norm(Cm*dw .- base_delY, 1)
+        limit = sqrt(eps(Float64))*max(1.0, norm(base_delY, 1))
+        if !isfinite(defect) || defect > limit
+            alt = _pm_qr_direction(Cm, base_delY, dS, ddS, entropy_floor, limit)
+            if alt === nothing
+                println("[PM QR FAILED] tid=", Threads.threadid(), " defect=", defect, " limit=", limit)
+                return nothing
+            end
+            dw = alt.dw
+            lambda = alt.lambda
+            println("[PM QR FALLBACK] tid=", Threads.threadid(), " defect_before=", defect, " defect_after=", alt.defect, " limit=", limit, " max_lambda=", maximum(abs, lambda))
+        end
+    end
     all(isfinite, dw) || error("SPEAR direction contains nonfinite values")
 
     orbit_before = Vector{Float64}(@view w_all[1:Norbit])

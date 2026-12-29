@@ -23,6 +23,7 @@ include("OSPM_Physics_PhaseVolume.jl")
 include("OSPM_Physics_Weights.jl")
 include("OSPM_Physics_Spherical_Orbits.jl")
 include("OSPM_Physics_Spherical_Scheduler.jl")
+include("OSPM_Physics_ProperMotionAudit.jl")
 
 @info "OSPMPhysicsSpherical supports spherical frc(r,theta)->(fr,0) and axisymmetric frc(r,theta)->(fr,ftheta)"
 
@@ -174,6 +175,8 @@ mutable struct OrbitWorkState
     A_kinematic::Matrix{Float64}
     A_light::Matrix{Float64}
 
+    pm_audit::Union{Nothing,PMAudit}
+    pm_nphi::Int
     projection_diag_enabled::Bool
     projection_v3d_mean::Matrix{Float64}
     projection_v3d_rms::Matrix{Float64}
@@ -624,6 +627,7 @@ function _init_orbit_work(
     parallel_init::Bool=true,
     worker_limit::Int=Threads.nthreads(),
     worker_pool=nothing,
+    pm_settings=nothing,
 )
     iseven(Norbit) || error(
         "OSPM prograde/retrograde orbit pairing requires even Norbit because " *
@@ -912,6 +916,7 @@ function _init_orbit_work(
     A_losvd = zeros(Float64, Nlosvd, Norbit)
     A_kinematic = zeros(Float64, Nspatial, Norbit)
 
+    pm_audit = pm_settings === nothing ? nothing : _pm_audit_init(Norbit, losvd_mode; pm_settings...)
     projection_diag_enabled =
         get(ENV, "OSPM_DIAG_ORBIT_FAMILIES", "0") == "1" &&
         losvd_mode !== :mode0_observables
@@ -1065,6 +1070,8 @@ function _init_orbit_work(
         A_kinematic,
         A_light,
 
+        pm_audit,
+        pm_settings === nothing ? 0 : pm_settings.pm_nphi,
         projection_diag_enabled,
         projection_v3d_mean,
         projection_v3d_rms,
@@ -1546,7 +1553,7 @@ function _build_compact_wphase(st::OrbitWorkState, successful_columns::Vector{In
     return wphase_use, phase_result.diagnostics, phase_result
 end
 
-function _accumulate_orbit_projection!(st::OrbitWorkState, r::Vector{Float64}, vr::Vector{Float64}, theta::Vector{Float64}, vtheta::Vector{Float64}, Lz0::Float64, Nhits::Int, nproj::Int, audit_nphi::Int, buffers::B, d3_constraints::D, observables::O) where {B,D,O}
+function _accumulate_orbit_projection!(st::OrbitWorkState, r::Vector{Float64}, vr::Vector{Float64}, theta::Vector{Float64}, vtheta::Vector{Float64}, Lz0::Float64, Nhits::Int, nproj::Int, audit_nphi::Int, buffers::B, d3_constraints::D, observables::O; pm_col::Int=0) where {B,D,O}
     (; s_arr, vlos_pro_buf, vlos_ret_buf, xsky_arr, ysky_arr, vlib_pro, spatial, col_light, col_kinematic, col_losvd_pro, col_losvd_ret, projection_hits, projection_v3d_sum, projection_v3d_sq_sum, projection_abs_vlos_pro_sum, projection_abs_vlos_ret_sum, projection_vlos_pro_sq_sum, projection_vlos_ret_sq_sum, projection_ratio_pro_sum, projection_ratio_ret_sum, projection_ratio_pro_lt_0p25, projection_ratio_ret_lt_0p25, projection_ratio_pro_lt_0p5, projection_ratio_ret_lt_0p5) = buffers
 
     @inbounds for sample_id in 1:(Nhits * nproj)
@@ -1581,6 +1588,9 @@ function _accumulate_orbit_projection!(st::OrbitWorkState, r::Vector{Float64}, v
             vphi_sample = f64(Lz0) / max(f64(r[k]) * _ssin(th_sample), 1.0e-30)
             s_sample, vpro_sample = _project_axisym_sample(f64(r[k]), f64(vr[k]), vt_sample, vphi_sample, th_sample, phi_sample, st.sini, st.cosi)
             vret_sample = -vpro_sample
+            if st.pm_audit !== nothing
+                _pm_audit_sample!(st.pm_audit, pm_col, f64(r[k]), f64(vr[k]), vt_sample, vphi_sample, th_sample, phi_sample, st.sini, st.cosi, s_sample)
+            end
         end
         ik = _bin_index(st.spatial_edges, s_sample)
         ik == 0 && continue
@@ -1655,7 +1665,7 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
     ysky_arr = st.losvd_target_mode === :mode0_observables ? Vector{Float64}(undef, st.nsteps) : Float64[]
     vlib_pro = st.losvd_target_mode === :mode0_observables ? zeros(Float64, st.observables.nvel, st.observables.nrlib, st.observables.nvlib) : zeros(Float64, 0, 0, 0)
     spatial = st.losvd_target_mode === :mode0_observables ? zeros(Float64, st.observables.nrlib, st.observables.nvlib) : zeros(Float64, 0, 0)
-    audit_nphi = parse(Int, get(ENV, "OSPM_ORBIT_PROJECTION_NPHI", "0"))
+    audit_nphi = st.pm_audit === nothing ? parse(Int, get(ENV, "OSPM_ORBIT_PROJECTION_NPHI", "0")) : st.pm_nphi
     0 <= audit_nphi <= 64 || error("Invalid audit azimuth sample count")
     audit_nphi == 0 || (st.losvd_target_mode === :resolved_stars && st.tracer_constraint_mode === :density_3d) || error("Audit projection requires resolved stars and D3 constraints")
     nproj = audit_nphi == 0 ? 1 : 2 * audit_nphi
@@ -1937,7 +1947,7 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
         fill!(projection_ratio_ret_lt_0p5, 0)
 
         projection_buffers = (s_arr=s_arr, vlos_pro_buf=vlos_pro_buf, vlos_ret_buf=vlos_ret_buf, xsky_arr=xsky_arr, ysky_arr=ysky_arr, vlib_pro=vlib_pro, spatial=spatial, col_light=col_light, col_kinematic=col_kinematic, col_losvd_pro=col_losvd_pro, col_losvd_ret=col_losvd_ret, projection_hits=projection_hits, projection_v3d_sum=projection_v3d_sum, projection_v3d_sq_sum=projection_v3d_sq_sum, projection_abs_vlos_pro_sum=projection_abs_vlos_pro_sum, projection_abs_vlos_ret_sum=projection_abs_vlos_ret_sum, projection_vlos_pro_sq_sum=projection_vlos_pro_sq_sum, projection_vlos_ret_sq_sum=projection_vlos_ret_sq_sum, projection_ratio_pro_sum=projection_ratio_pro_sum, projection_ratio_ret_sum=projection_ratio_ret_sum, projection_ratio_pro_lt_0p25=projection_ratio_pro_lt_0p25, projection_ratio_ret_lt_0p25=projection_ratio_ret_lt_0p25, projection_ratio_pro_lt_0p5=projection_ratio_pro_lt_0p5, projection_ratio_ret_lt_0p5=projection_ratio_ret_lt_0p5)
-        _accumulate_orbit_projection!(st, r, vr, theta, vtheta, f64(Lz0), Nhits, nproj, audit_nphi, projection_buffers, st.d3_constraints, st.observables)
+        _accumulate_orbit_projection!(st, r, vr, theta, vtheta, f64(Lz0), Nhits, nproj, audit_nphi, projection_buffers, st.d3_constraints, st.observables; pm_col=2 * c_claim - 1)
 
         col_light ./= Nhits
         if st.losvd_target_mode === :mode0_observables
@@ -1974,6 +1984,7 @@ function _orbit_worker!(st::OrbitWorkState; max_claims::Int=typemax(Int))
         @inbounds st.A_kinematic[:, col_ret] .= col_kinematic
         @inbounds st.A_light[:, col_pro] .= col_light
         @inbounds st.A_light[:, col_ret] .= col_light
+        st.pm_audit === nothing || _pm_audit_finalize_pair!(st.pm_audit, col_pro, Nhits * nproj)
         if st.projection_diag_enabled
             @inbounds for ik in 1:st.Nspatial
                 nhit = projection_hits[ik]
@@ -2223,7 +2234,98 @@ end
 # This is the Heart of the whole Pipeline
 # and is where all the parallelism is implemented
 
-function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{Float64}, valid_vlos::AbstractVector{Bool}, v_star_mps::Vector{Float64}, verr_star_mps::Vector{Float64}, sini::Float64, Norbit::Int, halo_type::String; stellar_model=nothing, surface_brightness_profile=nothing, tracer_constraint_mode="projected_light", alphat::Float64=DEFAULT_ALPHAT, apfac::Float64=DEFAULT_APFAC, light_rel_tol::Float64=DEFAULT_LIGHT_REL_TOL, light_sigma_tol::Float64=2.0, delta_chi2_iter_tol::Float64=DEFAULT_DELTA_CHI2_ITER_TOL, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, maxiter::Int=DEFAULT_MAXITER, timeout_s::Float64=120.0, fill_pct::Float64=DEFAULT_ORBIT_FILL_PCT, regional_floor::Float64=DEFAULT_ORBIT_REGIONAL_FLOOR, max_regional_gap::Float64=DEFAULT_ORBIT_MAX_REGIONAL_GAP, shell_band_count::Int=DEFAULT_ORBIT_SHELL_BANDS, coverage_check_every::Int=DEFAULT_ORBIT_COVERAGE_CHECK_EVERY, warn_fill_pct::Float64=DEFAULT_ORBIT_WARN_FILL_PCT, warn_success_pct::Float64=DEFAULT_ORBIT_WARN_SUCCESS_PCT, warn_regional_floor::Float64=DEFAULT_ORBIT_WARN_REGIONAL_FLOOR, warn_max_regional_gap::Float64=DEFAULT_ORBIT_WARN_MAX_REGIONAL_GAP, model_owner_limit::Int=0, initial_model_owners::Int=0, threads_per_model::Int=2, total_workers::Int=0, reserve_workers::Int=0, admission_worker_limit::Int=0, dynamic_admission::Bool=false, whole_model_admission::Bool=true, finishing_priority::Bool=true, R_inner_pc::Float64=30.0, velocity_edges=nothing, kinematic_bin_edges=nothing, light_bin_edges=nothing, Nvbin::Int=21, Ntheta_launch::Int=5, halo_q_axis_ratio::Float64=1.0, halo_params=nothing, losvd_target_mode=:current, resolved_kde_grid::Int=DEFAULT_RESOLVED_KDE_GRID, resolved_kde_width_bins::Float64=DEFAULT_RESOLVED_KDE_WIDTH_BINS, resolved_vmin_kms::Float64=DEFAULT_RESOLVED_VMIN_KMS, resolved_vmax_kms::Float64=DEFAULT_RESOLVED_VMAX_KMS, resolved_bootstraps::Int=DEFAULT_RESOLVED_BOOTSTRAPS, resolved_envelope_floor::Float64=DEFAULT_RESOLVED_ENVELOPE_FLOOR, observables_csv=nothing, losvd_conditioning=:vlos_cut, losvd_fit_statistic=nothing, delta_statistic_iter_tol::Float64=delta_chi2_iter_tol)
+# The Python bridge passes explicit settings. Off keeps the original result tuple.
+function _pm_batch_settings(mode, target, csv, pa, nphi, output, nbatch, losvd, tracer, statistic)
+    active = Symbol(mode)
+    active === :off && return nothing
+    active in (:diagnostic, :joint) || error("Unknown PM mode: $active")
+    losvd === :resolved_stars && tracer === :density_3d || error("PM requires resolved stars and density_3d")
+    active === :joint && statistic !== :legacy_chi2 && error("Joint PM requires legacy_chi2")
+    Symbol(target) === :aperture_dispersion || error("PM batches require aperture_dispersion")
+    csv isa AbstractString && isfile(csv) || error("Missing PM aperture target CSV")
+    pa isa Real && !(pa isa Bool) && isfinite(pa) || error("Invalid PM position angle")
+    nphi isa Integer && !(nphi isa Bool) && 1 <= nphi <= 64 || error("Invalid PM projection count")
+    if output !== nothing && !isempty(output)
+        nbatch == 1 || error("PM prediction CSV requires a single model")
+        ispath(output) && error("PM prediction CSV already exists: $output")
+    end
+    return (pm_mode=active, pm_target_mode=:aperture_dispersion, pm_targets_csv=String(csv), pm_pa_deg=Float64(pa), pm_nphi=Int(nphi), pm_output=output)
+end
+
+# The second fit is observational only. Its weights never enter ranking or the main diagnostics.
+function _pm_refit_only!(scores, i, audit, columns, seed_w, seed_diag, args...; pm_refit_window=nothing, kwargs...)
+    started = time_ns()
+    scores.pm_refit_converged[i] = 0.0
+    try
+        fit = _pm_compact_fit(audit, columns)
+        initial = _pm_chi2_state(fit, seed_w)
+        println("[PM WARM START] i=", i, " los_iterations=", seed_diag.iterations, " chi2_losvd=", seed_diag.chi_losvd, " chi2_pm=", initial.chi2_pm_total, " chi2_joint=", seed_diag.chi_losvd+initial.chi2_pm_total)
+        refit_tol = pm_refit_window === nothing ? min(kwargs[:delta_chi2_iter_tol], 1.0e-6) : pm_refit_window.joint
+        pm_refit_window !== nothing && println("[PM REFIT WINDOW] i=", i, " component=", pm_refit_window.component, " joint=", refit_tol, " required=", pm_refit_window.count)
+        println("[PM REFIT TOL] i=", i, " original=", kwargs[:delta_chi2_iter_tol], " refit=", refit_tol)
+        candidate, success, info = solve_weights(args...; kwargs..., delta_chi2_iter_tol=refit_tol, pm_fit=fit, pm_initial_weights=seed_w, pm_refit_window=pm_refit_window)
+        info === nothing && error("Missing refit diagnostics")
+        scores.pm_refit_iterations[i] = info.iterations
+        println("[PM REFIT STOP] i=", i, " tol=", info.delta_chi2_iteration_tol, " delta=", info.delta_chi2_iteration, " step=", info.stepfac, " light_ok=", info.light_constraint_ok, " slack_ok=", info.slack_consistent, " normalized=", info.normalized)
+        if success && info.solver_converged
+            isfinite(info.chi2_joint) || error("Nonfinite refit score")
+            scores.chi2_refit_losvd[i] = info.chi2_losvd
+            scores.chi2_refit_pm_radial[i] = info.chi2_pm_radial
+            scores.chi2_refit_pm_tangential[i] = info.chi2_pm_tangential
+            scores.chi2_refit_pm_total[i] = info.chi2_pm_total
+            scores.chi2_refit_joint[i] = info.chi2_joint
+            scores.pm_refit_weight_l1[i] = norm(candidate .- seed_w, 1)
+            scores.pm_refit_converged[i] = 1.0
+        end
+        println("[PM WARM END] i=", i, " converged=", success, " reason=", info.failure_reason, " iterations=", info.iterations, " light_rel=", info.max_light_relative_residual, " weight_change_l1=", scores.pm_refit_weight_l1[i], " refit_los=", scores.chi2_refit_losvd[i], " refit_pm=", scores.chi2_refit_pm_total[i], " refit_joint=", scores.chi2_refit_joint[i])
+    catch err
+        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        @warn "PM refit unavailable. Retaining LOSVD result." model_index=i exception=(err, catch_backtrace())
+    finally
+        scores.pm_refit_seconds[i] = (time_ns()-started)*1e-9
+        println("[PM WARM TIME] i=", i, " seconds=", scores.pm_refit_seconds[i])
+    end
+    return nothing
+end
+
+function _pm_batch_scores(settings, nbatch)
+    settings === nothing && return nothing
+    return (chi2_pm_radial=fill(NaN, nbatch), chi2_pm_tangential=fill(NaN, nbatch), chi2_pm_total=fill(NaN, nbatch), chi2_joint=fill(Inf, nbatch), score=fill(Inf, nbatch))
+end
+
+function _pm_record_scores!(scores, i, audit, columns, w, cl, wdiag)
+    joint = audit.pm_mode === :joint
+    if joint
+        radial = wdiag.chi2_pm_radial
+        tangential = wdiag.chi2_pm_tangential
+        isfinite(radial) && isfinite(tangential) && isfinite(cl + radial + tangential) || error("Nonfinite joint score")
+        isapprox(cl + (radial + tangential), wdiag.chi2_joint; rtol=1e-10, atol=1e-12) || error("Joint solver and batch scores disagree")
+        isempty(audit.output_path) || _pm_audit_report(audit, columns, w, cl; model_index=i)
+    else
+        # A failed diagnostic must not reject a valid LOS fit.
+        scores.score[i] = cl
+        try
+            predictions = _pm_audit_report(audit, columns, w, cl; model_index=i)
+            all(p -> p.support > 0.0 && isfinite(p.sigma_r) && isfinite(p.sigma_t), predictions) || error("Missing PM aperture support")
+            radial = sum(((p.sigma_r - audit.observed_r[j]) / audit.observed_r_err[j])^2 for (j,p) in enumerate(predictions))
+            tangential = sum(((p.sigma_t - audit.observed_t[j]) / audit.observed_t_err[j])^2 for (j,p) in enumerate(predictions))
+            isfinite(radial + tangential) || error("Nonfinite diagnostic PM score")
+        catch err
+            err isa InterruptException && rethrow()
+            @warn "PM diagnostic unavailable" model_index=i exception=(err, catch_backtrace())
+            return nothing
+        end
+    end
+    scores.chi2_pm_radial[i] = radial
+    scores.chi2_pm_tangential[i] = tangential
+    scores.chi2_pm_total[i] = radial + tangential
+    scores.chi2_joint[i] = cl + scores.chi2_pm_total[i]
+    scores.score[i] = joint ? scores.chi2_joint[i] : cl
+    println("[PM RESULT] i=", i, " mode=", audit.pm_mode, " chi2_losvd=", cl, " chi2_pm_radial=", radial, " chi2_pm_tangential=", tangential, " chi2_pm_total=", scores.chi2_pm_total[i], " chi2_joint=", scores.chi2_joint[i], " score=", scores.score[i])
+    return nothing
+end
+
+function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{Float64}, valid_vlos::AbstractVector{Bool}, v_star_mps::Vector{Float64}, verr_star_mps::Vector{Float64}, sini::Float64, Norbit::Int, halo_type::String; stellar_model=nothing, surface_brightness_profile=nothing, tracer_constraint_mode="projected_light", alphat::Float64=DEFAULT_ALPHAT, apfac::Float64=DEFAULT_APFAC, light_rel_tol::Float64=DEFAULT_LIGHT_REL_TOL, light_sigma_tol::Float64=2.0, delta_chi2_iter_tol::Float64=DEFAULT_DELTA_CHI2_ITER_TOL, entropy_floor::Float64=DEFAULT_ENTROPY_FLOOR, maxiter::Int=DEFAULT_MAXITER, timeout_s::Float64=120.0, fill_pct::Float64=DEFAULT_ORBIT_FILL_PCT, regional_floor::Float64=DEFAULT_ORBIT_REGIONAL_FLOOR, max_regional_gap::Float64=DEFAULT_ORBIT_MAX_REGIONAL_GAP, shell_band_count::Int=DEFAULT_ORBIT_SHELL_BANDS, coverage_check_every::Int=DEFAULT_ORBIT_COVERAGE_CHECK_EVERY, warn_fill_pct::Float64=DEFAULT_ORBIT_WARN_FILL_PCT, warn_success_pct::Float64=DEFAULT_ORBIT_WARN_SUCCESS_PCT, warn_regional_floor::Float64=DEFAULT_ORBIT_WARN_REGIONAL_FLOOR, warn_max_regional_gap::Float64=DEFAULT_ORBIT_WARN_MAX_REGIONAL_GAP, model_owner_limit::Int=0, initial_model_owners::Int=0, threads_per_model::Int=2, total_workers::Int=0, reserve_workers::Int=0, admission_worker_limit::Int=0, dynamic_admission::Bool=false, whole_model_admission::Bool=true, finishing_priority::Bool=true, R_inner_pc::Float64=30.0, velocity_edges=nothing, kinematic_bin_edges=nothing, light_bin_edges=nothing, Nvbin::Int=21, Ntheta_launch::Int=5, halo_q_axis_ratio::Float64=1.0, halo_params=nothing, losvd_target_mode=:current, resolved_kde_grid::Int=DEFAULT_RESOLVED_KDE_GRID, resolved_kde_width_bins::Float64=DEFAULT_RESOLVED_KDE_WIDTH_BINS, resolved_vmin_kms::Float64=DEFAULT_RESOLVED_VMIN_KMS, resolved_vmax_kms::Float64=DEFAULT_RESOLVED_VMAX_KMS, resolved_bootstraps::Int=DEFAULT_RESOLVED_BOOTSTRAPS, resolved_envelope_floor::Float64=DEFAULT_RESOLVED_ENVELOPE_FLOOR, observables_csv=nothing, losvd_conditioning=:vlos_cut, losvd_fit_statistic=nothing, delta_statistic_iter_tol::Float64=delta_chi2_iter_tol, pm_mode=:off, pm_target_mode=:aperture_dispersion, pm_targets_csv=nothing, pm_pa_deg=nothing, pm_nphi=0, pm_output=nothing, pm_diagnostic_refit::Bool=false, pm_refit_window=nothing)
     nrow, nbatch = size(thetas)
     surface_brightness_profile === nothing && error("surface_brightness_profile is required for OSPM; no star-count fallback is allowed")
     apfac > 0.0 || error("apfac must be positive")
@@ -2293,6 +2395,7 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
     stellar_model_jl = normalize_stellar_model(stellar_model)
     surface_brightness_profile_jl = normalize_surface_brightness_profile(surface_brightness_profile)
     tracer_constraint_mode_sym = _normalize_tracer_constraint_mode(tracer_constraint_mode)
+    pm_settings = _pm_batch_settings(pm_mode, pm_target_mode, pm_targets_csv, pm_pa_deg, pm_nphi, pm_output, nbatch, losvd_target_mode_sym, tracer_constraint_mode_sym, losvd_fit_statistic_sym)
     prewarm_stellar_force_cache(stellar_model_jl)
     light_edges_force = light_bin_edges === nothing ? resolve_spatial_edges(kinematic_bin_edges) : resolve_light_edges(light_bin_edges)
     audit_rmax, _ = _audit_outer_orbit_settings()
@@ -2305,6 +2408,11 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
     end
     status = fill(4, nbatch)
     chi2_losvd = fill(Inf, nbatch)
+    pm_scores = _pm_batch_scores(pm_settings, nbatch)
+    if pm_diagnostic_refit
+        pm_settings !== nothing && pm_settings.pm_mode === :diagnostic && losvd_fit_statistic_sym === :legacy_chi2 || error("PM refit requires diagnostic mode and legacy_chi2")
+        pm_scores = merge(pm_scores, (pm_refit_converged=fill(NaN, nbatch), pm_refit_iterations=fill(NaN, nbatch), pm_refit_seconds=fill(NaN, nbatch), pm_refit_weight_l1=fill(NaN, nbatch), chi2_refit_losvd=fill(NaN, nbatch), chi2_refit_pm_radial=fill(NaN, nbatch), chi2_refit_pm_tangential=fill(NaN, nbatch), chi2_refit_pm_total=fill(NaN, nbatch), chi2_refit_joint=fill(NaN, nbatch)))
+    end
     chi2_inner = fill(Inf, nbatch)
     chi2_outer = fill(Inf, nbatch)
     delta_chi2_iteration = fill(Inf, nbatch)
@@ -2612,7 +2720,7 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
                     end
                     model_init_t0 = _julia_stage_begin(i, "MODEL_INIT", tid)
                     ctx = get_halo_context(rho_s, r_s, MBH, ML, halo_type; stellar_model=stellar_model_jl, required_rmax_m=required_force_rmax_m, halo_q_axis_ratio=halo_q_axis_ratio, halo_params=halo_params)
-                    ws = _init_orbit_work(Norbit, R_star_m, valid_vlos, v_star_mps, verr_star_mps, sini, ctx; nsteps=DEFAULT_NSTEPS, Lfrac=DEFAULT_LFRAC, dt_frac_orbit=DEFAULT_DT_FRAC, max_attempts_factor=DEFAULT_MAX_ATTEMPTS, t_deadline=theta_deadline, velocity_edges=velocity_edges, light_bin_edges=light_bin_edges, kinematic_bin_edges=kinematic_bin_edges, Nvbin=Nvbin, Ntheta_launch=Ntheta_launch, fill_pct=fill_pct, regional_floor=regional_floor, max_regional_gap=max_regional_gap, shell_band_count=shell_band_count, coverage_check_every=coverage_check_every, tracer_constraint_mode=tracer_constraint_mode_sym, losvd_target_mode=losvd_target_mode_sym, observables=observables, precomputed_d3_constraints=batch_d3_constraints, worker_limit=workers_per_model, worker_pool=worker_pool)
+                    ws = _init_orbit_work(Norbit, R_star_m, valid_vlos, v_star_mps, verr_star_mps, sini, ctx; nsteps=DEFAULT_NSTEPS, Lfrac=DEFAULT_LFRAC, dt_frac_orbit=DEFAULT_DT_FRAC, max_attempts_factor=DEFAULT_MAX_ATTEMPTS, t_deadline=theta_deadline, velocity_edges=velocity_edges, light_bin_edges=light_bin_edges, kinematic_bin_edges=kinematic_bin_edges, Nvbin=Nvbin, Ntheta_launch=Ntheta_launch, fill_pct=fill_pct, regional_floor=regional_floor, max_regional_gap=max_regional_gap, shell_band_count=shell_band_count, coverage_check_every=coverage_check_every, tracer_constraint_mode=tracer_constraint_mode_sym, losvd_target_mode=losvd_target_mode_sym, observables=observables, precomputed_d3_constraints=batch_d3_constraints, worker_limit=workers_per_model, worker_pool=worker_pool, pm_settings=pm_settings)
                     _julia_stage_end(i, "MODEL_INIT", tid, model_init_t0)
                     lock(work_states_lock)
                     try
@@ -2786,7 +2894,10 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
                             losvd_counts === nothing && error("multinomial LOSVD fit requires resolved-star integer counts")
                             w, ok, wdiag = solve_weights_multinomial(A_light_fit, A_losvd, A_kinematic, light_target_fit, light_sigma_fit, losvd_counts; Nspatial=ws.Nspatial, Nvbin=ws.Nvbin, conditioning=losvd_conditioning_sym, alphat=alphat, light_rel_tol=light_rel_tol, light_sigma_tol=light_sigma_tol, delta_statistic_iter_tol=delta_statistic_iter_tol, wphase=wphase_use, maxiter=maxiter, seed=UInt(i), entropy_floor=entropy_floor, apfac=apfac, return_diag=true)
                         else
-                            w, ok, wdiag = solve_weights(A_light_fit, A_losvd, light_target_fit, light_sigma_fit, losvd_target, losvd_sigma; Nspatial=ws.Nspatial, Nvbin=ws.Nvbin, alphat=alphat, light_rel_tol=light_rel_tol, light_sigma_tol=light_sigma_tol, delta_chi2_iter_tol=delta_chi2_iter_tol, wphase=wphase_use, maxiter=maxiter, seed=UInt(i), entropy_floor=entropy_floor, apfac=apfac, return_diag=true)
+                            w, ok, wdiag = solve_weights(A_light_fit, A_losvd, light_target_fit, light_sigma_fit, losvd_target, losvd_sigma; Nspatial=ws.Nspatial, Nvbin=ws.Nvbin, alphat=alphat, light_rel_tol=light_rel_tol, light_sigma_tol=light_sigma_tol, delta_chi2_iter_tol=delta_chi2_iter_tol, wphase=wphase_use, maxiter=maxiter, seed=UInt(i), entropy_floor=entropy_floor, apfac=apfac, return_diag=true, pm_fit=_pm_fit_data(ws.pm_audit, coverage.successful_columns), pm_rank_control=(!pm_diagnostic_refit && ws.pm_audit !== nothing && ws.pm_audit.pm_mode === :diagnostic))
+                            if ok && pm_diagnostic_refit
+                                _pm_refit_only!(pm_scores, i, ws.pm_audit, coverage.successful_columns, w, wdiag, A_light_fit, A_losvd, light_target_fit, light_sigma_fit, losvd_target, losvd_sigma; pm_refit_window=pm_refit_window, Nspatial=ws.Nspatial, Nvbin=ws.Nvbin, alphat=alphat, light_rel_tol=light_rel_tol, light_sigma_tol=light_sigma_tol, delta_chi2_iter_tol=delta_chi2_iter_tol, wphase=wphase_use, maxiter=maxiter, seed=UInt(i), entropy_floor=entropy_floor, apfac=apfac, return_diag=true)
+                            end
                         end
                     finally
                         Threads.atomic_add!(scheduler_counters.weight_models, -1)
@@ -2912,7 +3023,7 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
                     Threads.atomic_xchg!(ws.phase, 3)
                     continue
                 end
-                _print_diagnostics!(i, tid, wdiag, cl)
+                _print_diagnostics!(i, tid, wdiag, ws.pm_audit !== nothing && ws.pm_audit.pm_mode === :joint ? wdiag.chi2_joint : cl)
                 if losvd_target_mode_sym === :resolved_stars && losvd_window_diag !== nothing
                     if losvd_window_diag.max_outside_fraction > DEFAULT_RESOLVED_SELECTION_WARN_FRACTION
                         println("[LOSVD SELECTION NOTICE] i=", i, " worst_bin=", losvd_window_diag.worst_bin, " max_aperture_outside_fraction=", losvd_window_diag.max_outside_fraction, " warning_fraction=", DEFAULT_RESOLVED_SELECTION_WARN_FRACTION, " action=diagnostic_only", " chi2_losvd=", cl)
@@ -2926,6 +3037,9 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
                     continue
                 end
 
+                    if ws.pm_audit !== nothing
+                        _pm_record_scores!(pm_scores, i, ws.pm_audit, coverage.successful_columns, w, cl, wdiag)
+                    end
                     if get(ENV, "OSPM_DIAG_OUTER_SHELL_REFITS", "0") == "1"
                         if losvd_target_mode_sym === :resolved_stars && losvd_fit_statistic_sym === :legacy_chi2
                             try
@@ -3073,13 +3187,14 @@ function evaluate_batch_theta(thetas::AbstractMatrix{<:Real}, R_star_m::Vector{F
         Threads.atomic_xchg!(scheduler_counters.stop_monitor, 1)
         wait(dispatcher_task)
     end
-    return (status, chi2_losvd, chi2_inner, chi2_outer, delta_chi2_iteration, max_light_relative_residual, max_light_sigma_residual, light_constraint_ok, solver_converged, solver_iterations,
+    results = (status, chi2_losvd, chi2_inner, chi2_outer, delta_chi2_iteration, max_light_relative_residual, max_light_sigma_residual, light_constraint_ok, solver_converged, solver_iterations,
     solver_failure_reason, N_inner, N_outer, N_nonzero_weights, effective_N_orbits, max_weight_fraction, coverage_status, coverage_issue_region, coverage_issue_axis,
     coverage_issue_shell_bands, coverage_reasons, coverage_fraction, coverage_attempted_fraction, coverage_success_fraction, coverage_shell_min, coverage_lfrac_min,
     coverage_theta_min, coverage_shell_gap, coverage_lfrac_gap, coverage_theta_gap, coverage_joint_holes, coverage_deadline_hit, successful_base_orbits, planned_base_orbits,
     phase_volume_valid, phase_volume_convention, phase_volume_normalization, phase_volume_launches_recorded, phase_volume_sos_recorded, phase_volume_valid_base_orbits,
     phase_volume_invalid_recorded_orbits, phase_volume_nested_groups, phase_volume_duplicate_area_clusters, phase_volume_duplicate_area_orbits, raw_phase_volume_min,
     raw_phase_volume_max, raw_phase_volume_dynamic_range, normalized_phase_volume_min, normalized_phase_volume_max, wphase_min, wphase_max, wphase_dynamic_range, wphase_pair_max_relative_mismatch)
+    return pm_scores === nothing ? results : (results..., pm_scores)
 end
 
 end # module

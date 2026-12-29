@@ -594,12 +594,142 @@ class Agent(nn.Module):
     def act(self, x, noise):
         return torch.clamp(self.forward(x) + noise * torch.randn_like(x), -1.0, 1.0)
 
+def _pm_deck_metadata(config):
+    mode = str(config.get("PROPER_MOTION_MODE", "off")).strip().lower()
+    if mode == "off":
+        return None
+    if mode not in ("diagnostic", "joint"):
+        raise ValueError("Unknown PROPER_MOTION_MODE")
+    from OSPM.Physics.OSPM_Deterministic import _pm_metadata
+    metadata = _pm_metadata(config, mode)
+    if "pm_refit_method" in metadata:
+        metadata["optimization_target"] = config.get("OPTIMIZATION_TARGET", "losvd")
+    return metadata
+
+
+def _warm_rank(los, results, j, target):
+    if target == "losvd":
+        return los
+    if target != "joint":
+        raise ValueError(f"Unknown optimization target {target!r}")
+    if results["pm_refit_converged"][j] != 1 or not np.isfinite(los) or los <= 1e-12:
+        return np.inf
+    value = float(results["chi2_refit_joint"][j])
+    return value if np.isfinite(value) and value > 1e-12 else np.inf
+
+
+def _validate_pm_deck(df, metadata):
+    if metadata is None:
+        if "proper_motion_mode" in df and not df["proper_motion_mode"].fillna("off").eq("off").all():
+            raise RuntimeError("Cannot resume a PM deck with PM off. Select a separate CSV_PATH.")
+        return
+    from OSPM.Physics.OSPM_Physics import PM_RESULT_NAMES
+    if "pm_refit_stable_iterations" in df and "pm_refit_stable_iterations" not in metadata:
+        raise RuntimeError("Cannot resume a buffered refit deck without its convergence settings")
+    if "pm_refit_method" in df and "pm_refit_method" not in metadata:
+        raise RuntimeError("Use a separate CSV for a different PM diagnostic")
+    if "pm_refit_method" in metadata:
+        from OSPM.Physics.OSPM_Physics import PM_REFIT_NAMES
+        if not set(PM_REFIT_NAMES).issubset(df.columns):
+            raise RuntimeError("Incomplete PM refit deck")
+    required = set(metadata) | set(PM_RESULT_NAMES) | {"chi2", "chi2_losvd", "status"}
+    if not required.issubset(df.columns):
+        raise RuntimeError("Existing deck lacks PM columns. Select a separate CSV_PATH.")
+    for name, value in metadata.items():
+        if name == "pm_targets_csv":
+            continue  # A relocated copy is identified by its content hash.
+        matches = np.allclose(df[name], value, rtol=1e-12, atol=1e-12) if isinstance(value, float) else df[name].eq(value).all()
+        if not matches:
+            raise RuntimeError(f"PM deck mismatch for {name}. Select a separate CSV_PATH.")
+    accepted = df.loc[df["status"].astype(str).str.startswith("pass_")]
+    if accepted.empty:
+        return
+    def column(name):
+        return pd.to_numeric(accepted[name], errors="coerce").to_numpy(dtype=float)
+    rank = column("chi2")
+    los = column("chi2_losvd")
+    joint = column("chi2_joint")
+    expected = joint if metadata["proper_motion_mode"] == "joint" else los
+    if "optimization_target" in metadata:
+        done = column("pm_refit_converged") == 1
+        refit = column("chi2_refit_joint")
+        if metadata["optimization_target"] == "joint":
+            if not done.all() or not np.isfinite(refit).all() or (refit <= 1e-12).any():
+                raise RuntimeError("Passed joint row requires a converged warm refit")
+            expected = refit
+        pm = column("chi2_refit_pm_total")[done]
+        parts = column("chi2_refit_pm_radial")[done] + column("chi2_refit_pm_tangential")[done]
+        combined = column("chi2_refit_losvd")[done] + pm
+        if not np.isfinite(refit[done]).all() or not np.allclose(pm, parts, rtol=1e-10, atol=1e-12) or not np.allclose(refit[done], combined, rtol=1e-10, atol=1e-12):
+            raise RuntimeError("Inconsistent saved warm refit components")
+        if "reward" not in accepted or not np.allclose(column("reward"), -expected, rtol=1e-10, atol=1e-12):
+            raise RuntimeError("Saved AI reward disagrees with optimization target")
+    if not np.isfinite(rank).all() or not np.isfinite(los).all() or not np.allclose(rank, expected, rtol=1e-10, atol=1e-12) or not np.allclose(rank, column("score"), rtol=1e-10, atol=1e-12):
+        raise RuntimeError("Saved PM ranking scores disagree with the requested mode")
+    total = column("chi2_pm_total")
+    valid = np.isfinite(total)
+    if metadata["proper_motion_mode"] == "joint" and not valid.all():
+        raise RuntimeError("Missing PM score in a passed joint model")
+    components = column("chi2_pm_radial") + column("chi2_pm_tangential")
+    if not np.allclose(total[valid], components[valid], rtol=1e-10, atol=1e-12) or not np.allclose(joint[valid], los[valid] + total[valid], rtol=1e-10, atol=1e-12):
+        raise RuntimeError("Inconsistent saved PM components")
+
+
+def _evaluate_pm_batch(Main, batch_call, options, count):
+    from OSPM.Physics.OSPM_Physics import PM_RESULT_NAMES, _pm_batch_result
+    mode, target, path, pa, nphi, window, refit = options
+    Main._ospm_pm_path = path
+    suffix = f', pm_mode="{mode}", pm_target_mode="{target}", pm_targets_csv=String(_ospm_pm_path), pm_pa_deg={pa!r}, pm_nphi={nphi}, pm_diagnostic_refit={str(refit).lower()}, pm_refit_window={window})'
+    raw = Main.seval(batch_call + suffix)
+    from OSPM.Physics.OSPM_Physics import PM_REFIT_NAMES
+    names = PM_RESULT_NAMES + (PM_REFIT_NAMES if refit else ())
+    arrays = _pm_batch_result(raw, mode, count, refit)
+    return arrays[:-len(names)], dict(zip(names, arrays[-len(names):]))
+
+
+
+def _atomic_deck_csv(frame, path):
+    """Publish one uncompressed, single-writer CSV on the same filesystem."""
+    import tempfile
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    try:
+        mode = os.stat(target).st_mode & 0o777
+    except FileNotFoundError:
+        mode = None
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=directory, prefix=".ospm-", suffix=".tmp", delete=False) as stream:
+            temp = stream.name
+            frame.to_csv(stream, index=False)
+            stream.flush()
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
 class Deck:
     def __init__(self, config):
         required_columns = list(config["REQUIRE_COLUMNS"])
         self.config = config
         self.path = config["CSV_PATH"]
         self.cols = list(dict.fromkeys(required_columns + PHASE_VOLUME_DIAG_COLUMNS + LOSVD_SCORE_DIAG_COLUMNS + (MASS_CONSTRAINT_DIAG_COLUMNS if any(isinstance(config.get(key), dict) and config[key].get("enabled", False) for key in ("HALO_CONSTRAINTS", "ENCLOSED_MASS_CONSTRAINTS")) else [])))
+        self.pm_metadata = _pm_deck_metadata(config)
+        target = config.get("OPTIMIZATION_TARGET", "losvd")
+        if target not in ("losvd", "joint") or (target == "joint" and (self.pm_metadata or {}).get("pm_refit_method") != "losvd_seed"):
+            raise ValueError("Invalid optimization target or missing PM warm refit")
+        if self.pm_metadata is not None:
+            from OSPM.Physics.OSPM_Physics import PM_RESULT_NAMES
+            self.cols = list(dict.fromkeys(self.cols + ["chi2_losvd", *PM_RESULT_NAMES, *self.pm_metadata]))
+        if "PROPER_MOTION_ENABLED" in config:
+            from OSPM.Physics.OSPM_Physics import PM_REFIT_NAMES, PM_RESULT_NAMES
+            self.cols = list(dict.fromkeys(self.cols + list(PM_RESULT_NAMES[:-1]) + list(PM_REFIT_NAMES)))
         self.params, self.flush = config["PARAMETER_NAMES"], int(config.get("CSV_FLUSH_INTERVAL", 10))
         self._dirty = 0; self._buf = []; self._pbuf = []; self._sbuf = []
         self.constraints = None
@@ -609,14 +739,22 @@ class Deck:
         d = os.path.dirname(self.path)
         if d: os.makedirs(d, exist_ok=True)
         if os.path.exists(self.path):
-            df = pd.read_csv(self.path)
+            df = pd.read_csv(self.path, dtype={"coverage_issue_shell_bands": "string"}, float_precision="round_trip")
+            _validate_pm_deck(df, self.pm_metadata)
+            if self.pm_metadata is None and self.config.get("PROPER_MOTION_ENABLED") is False:
+                # Preserve existing LOSVD headers. Older decks lack the optional PM diagnostics.
+                from OSPM.Physics.OSPM_Physics import PM_REFIT_NAMES, PM_RESULT_NAMES
+                optional = set(PM_RESULT_NAMES[:-1] + PM_REFIT_NAMES).difference(self.config["REQUIRE_COLUMNS"])
+                self.cols = [c for c in self.cols if c not in optional or c in df.columns]
             for column in LOSVD_SCORE_DIAG_COLUMNS + [c for c in MASS_CONSTRAINT_DIAG_COLUMNS if c in self.cols]:
                 if column not in df.columns:
                     df[column] = np.nan
         else:
             row = {k: np.nan for k in self.cols}
             for i, k in enumerate(self.params): row[k] = self.config["INITIAL_THETA"][i]
-            row["status"] = "todo"; df = pd.DataFrame([row]); df.to_csv(self.path, index=False)
+            if self.pm_metadata is not None:
+                row.update(self.pm_metadata)
+            row["status"] = "todo"; df = pd.DataFrame([row]); _atomic_deck_csv(df, self.path)
         missing = [c for c in self.cols if c not in df.columns]
         if missing: raise KeyError(f"Deck missing required columns: {missing}")
         self.df = df[self.cols].copy()
@@ -642,7 +780,7 @@ class Deck:
         self._buf.clear(); self._pbuf.clear(); self._sbuf.clear()
     def save(self):
         save_t0 = time.perf_counter()
-        self._flush_buf(); self.df.to_csv(self.path, index=False)
+        self._flush_buf(); _atomic_deck_csv(self.df, self.path)
         print(f"[Deck] saved {len(self.df)} rows → {self.path}", flush=True)
         _pipeline_trace("DECK_SAVE", save_t0, rows=len(self.df))
     def _all_params(self):  return np.vstack([self._params_arr, np.array(self._pbuf)]) if self._pbuf else self._params_arr
@@ -659,6 +797,8 @@ class Deck:
         row_dict |= dict(chi2=chi2, reward=reward, status=status, proposal_id=pid)
         if diag is not None:
             row_dict.update(diag)
+        if self.pm_metadata is not None:
+            row_dict.update(self.pm_metadata)
         self._buf.append([row_dict.get(k) for k in self.cols])
         self._pbuf.append([theta[i] for i in range(len(self.params))])
         self._sbuf.append(status)
@@ -1099,6 +1239,16 @@ def run_daemon(config, physics_engine):
     losvd_conditioning = _normalize_losvd_conditioning(opt("LOSVD_CONDITIONING", "losvd_conditioning", default=None))
     losvd_fit_statistic = _normalize_losvd_fit_statistic(opt("LOSVD_FIT_STATISTIC", "losvd_fit_statistic", default=None), losvd_target_mode)
     _validate_deck_score_contract(deck.df, losvd_fit_statistic, losvd_conditioning)
+    warm_target = (deck.pm_metadata or {}).get("optimization_target")
+    pm_options = None
+    if deck.pm_metadata is not None:
+        from OSPM.Physics.OSPM_Physics import _pm_batch_options
+        pm_options = _pm_batch_options(config, losvd_target_mode, tracer_constraint_mode, losvd_fit_statistic)
+        if warm_target is not None:
+            if pm_options[0] != "diagnostic" or not pm_options[-1]:
+                raise ValueError("Warm ranking requires diagnostic PM with refit")
+            print(f"[PM RANK] target={warm_target}", flush=True)
+        print(f"[PM DAEMON] mode={pm_options[0]} targets={pm_options[2]} nphi={pm_options[4]}", flush=True)
     resolved_kde_grid = int(opt("RESOLVED_KDE_GRID", "resolved_kde_grid", default=17))
     resolved_kde_width_bins = float(opt("RESOLVED_KDE_WIDTH_BINS", "resolved_kde_width_bins", default=3.0))
     resolved_vmin_kms = float(opt("RESOLVED_VMIN_KMS", "resolved_vmin_kms", default=-25.0))
@@ -1385,11 +1535,16 @@ def run_daemon(config, physics_engine):
         if not finite_chi2:
             chi2 = np.inf
         diag = {} if diag is None else dict(diag)
-        diag["chi2_losvd"] = chi2
+        if pm_options is None:
+            diag["chi2_losvd"] = chi2
+        else:
+            diag["score"] = chi2
         diag["losvd_fit_statistic"] = losvd_fit_statistic
         diag["losvd_conditioning"] = losvd_conditioning
 
         reward = fixer.reward(status, chi2)
+        if warm_target is not None:
+            print(f"[PM RANK RESULT] pid={pid} target={warm_target} status={status} score={chi2} reward={reward}", flush=True)
         final_status = f"{status}_{label}"
         t_add = time.perf_counter()
         deck.add(theta, chi2, reward, pid, final_status, diag=diag)
@@ -1517,7 +1672,7 @@ def run_daemon(config, physics_engine):
                     _pipeline_trace("PYTHON_PRE_JULIA", prep_t0, models=len(chunk_thetas), halo=halo_type_chunk)
                     julia_t0 = time.perf_counter()
                     _pipeline_trace("ENTER_JULIA", models=len(chunk_thetas), halo=halo_type_chunk)
-                    batch_result = Main.seval("""
+                    batch_call = """
 OSPMPhysicsSpherical.evaluate_batch_theta(
 _theta_mat_jl,
 _R_star_jl,
@@ -1574,9 +1729,11 @@ halo_q_axis_ratio=_halo_q_axis_ratio_jl,
 halo_params=_halo_params_jl,
 velocity_edges=_velocity_edges_jl,
 light_bin_edges=_light_bins_jl,
-kinematic_bin_edges=_kin_bins_jl
-)
-""")
+kinematic_bin_edges=_kin_bins_jl"""
+                    if pm_options is None:
+                        batch_result = Main.seval(batch_call + "\n)\n")
+                    else:
+                        batch_result, pm_arrays = _evaluate_pm_batch(Main, batch_call, pm_options, len(chunk_thetas))
                     _pipeline_trace("EXIT_JULIA", julia_t0, models=len(chunk_thetas), halo=halo_type_chunk)
                     post_t0 = time.perf_counter()
 
@@ -1641,10 +1798,15 @@ kinematic_bin_edges=_kin_bins_jl
 
                     for j, (theta, pid, label, halo_type_variant) in enumerate(chunk_props):
                         code = int(status_code_vec[j])
-                        raw_chi2 = float(chi2_vec[j])
+                        losvd_score = float(chi2_vec[j])
+                        raw_chi2 = losvd_score if pm_options is None else float(pm_arrays["score"][j])
+                        if warm_target is not None:
+                            raw_chi2 = _warm_rank(losvd_score, pm_arrays, j, warm_target) if code == 0 else np.inf
                         finite_chi2 = _score_is_valid(raw_chi2, losvd_fit_statistic)
                         if code == 0:
                             status = "pass" if finite_chi2 else "numeric_fail"
+                            if warm_target == "joint" and not finite_chi2:
+                                status = "pm_refit_failed"
                         else:
                             status = {1: "orbit_fail", 2: "solver_failed", 3: "physics_exception", 4: "timeout"}.get(code, "unknown_fail")
                         chi2 = raw_chi2 if finite_chi2 else np.inf
@@ -1652,7 +1814,7 @@ kinematic_bin_edges=_kin_bins_jl
                         coverage_issue_region = str(coverage_issue_region_vec[j])
                         coverage_issue_axis = str(coverage_issue_axis_vec[j])
                         diag = dict(
-                            chi2_losvd=chi2,
+                            chi2_losvd=chi2 if pm_options is None else losvd_score,
                             delta_chi2_iteration=float(delta_chi2_iteration_vec[j]),
                             max_light_relative_residual=float(max_light_relative_residual_vec[j]),
                             max_light_sigma_residual=float(max_light_sigma_residual_vec[j]),
@@ -1714,6 +1876,8 @@ kinematic_bin_edges=_kin_bins_jl
                             wphase_dynamic_range=float(wphase_dynamic_range_vec[j]),
                             wphase_pair_max_relative_mismatch=float(wphase_pair_max_relative_mismatch_vec[j]),
                         )
+                        if pm_options is not None:
+                            diag.update({name: float(values[j]) for name, values in pm_arrays.items()})
                         _, constraint_diag = constraints.check(theta, halo_type_variant)
                         diag.update(constraint_diag)
                         stop_now, record = _record(theta, pid, label, status, chi2, diag=diag)

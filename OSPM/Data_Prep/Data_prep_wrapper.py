@@ -466,9 +466,48 @@ def write_manifest(galaxy: str, paths: dict[str, Path], contract: dict, losvd: d
 # MAIN
 # ============================================================================
 
+def run_pm_prep(cfg: dict, *, check=True, yes=False):
+    """Prepare only the configured PM products. Never enter the LOS rebuild."""
+    mode = str(cfg.get("PROPER_MOTION_MODE", "off")).strip().lower()
+    if mode == "off":
+        print("[PM PREP] disabled by galaxy config. No products requested.")
+        return None
+    if mode not in {"diagnostic", "joint"}:
+        raise ValueError("Invalid PROPER_MOTION_MODE")
+    if str(cfg.get("LOSVD_TARGET_MODE", "")).strip().lower() != "resolved_stars" or cfg.get("TRACER_CONSTRAINT_MODE") != "density_3d":
+        raise ValueError("Proper motion requires resolved_stars and density_3d constraints")
+    if mode == "joint" and str(cfg.get("LOSVD_FIT_STATISTIC", "legacy_chi2")).strip().lower() != "legacy_chi2":
+        raise ValueError("Joint proper-motion fitting requires legacy_chi2")
+
+    if __package__:
+        from .Build_pm_audit_targets import _path, prepare_pm
+    else:
+        from Build_pm_audit_targets import _path, prepare_pm
+
+    outputs = [_path(require_config(cfg, f"PROPER_MOTION_{name}_CSV")) for name in ("STARS", "APERTURES", "TARGETS")]
+    stellar = cfg.get("STELLAR_MODEL") or {}
+    photometry = cfg.get("DATA_PREP", {}).get("surface_brightness", {})
+    protected = [cfg.get(key) for key in ("DATA_CSV", "KINEMATIC_BINS_CSV", "SURFACE_BRIGHTNESS_CSV", "KARL_OBSERVABLES_CSV", "CSV_PATH")]
+    protected.extend([stellar.get("grid_csv"), stellar.get("tracer_grid_csv"), photometry.get("input_csv")])
+    for value in protected:
+        if value and (_path(value) in outputs or path_from_config(value) in outputs):
+            raise ValueError(f"PM output conflicts with a protected galaxy path: {value}")
+
+    print(f"[PM PREP] mode={mode} check={check}")
+    missing = [path for path in outputs if not path.exists()]
+    if not check and missing and CONFIRM_BEFORE_WRITE and not yes:
+        for path in missing:
+            print("[PM PREP] proposed output", path)
+        if input("Create missing PM products? [y/N]: ").strip().lower() not in {"y", "yes"}:
+            print("Cancelled. No products written.")
+            return None
+    return prepare_pm(cfg, check=check or not missing)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Run the config-driven OSPM galaxy data-prep pipeline.")
     parser.add_argument("--galaxy", required=True, help="Galaxy profile directory/config name, for example Draco or Segue1.")
+    parser.add_argument("--pm-only", action="store_true", help="Prepare only galaxy-configured PM products. Leaves LOS and light products untouched.")
     parser.add_argument("--check", action="store_true", help="Validate observational inputs/config and print the plan without writing products.")
     parser.add_argument("--yes", action="store_true", help="Skip the interactive confirmation prompt.")
     parser.add_argument("--no-plots", action="store_true", help="Generate data products but skip surface-brightness and final diagnostic plots.")
@@ -484,6 +523,11 @@ def main():
         raise FileNotFoundError(f"Galaxy profile directory does not exist: {root}")
 
     cfg = load_config(config_path(galaxy))
+    if args.pm_only:
+        run_pm_prep(cfg, check=args.check, yes=args.yes)
+        return
+    if str(cfg.get("PROPER_MOTION_MODE", "off")).strip().lower() != "off":
+        raise ValueError("Use --pm-only for PM-enabled profiles. Full prep regenerates LOS bins.")
     paths = resolved_paths(galaxy, cfg)
     contract = validate_config_contract(cfg)
     prep = validate_data_prep_config(cfg)

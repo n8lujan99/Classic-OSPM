@@ -483,6 +483,82 @@ def build_A_matrix_from_theta(obs, theta, *, halo_type="nfw", diag=False, config
     ctx = build_dynamics_context( theta=theta, halo_type=halo_type, halo_parameterization=halo_parameterization, stellar_model=getattr(obs, "stellar_model", None), surface_brightness_profile=surface_brightness_profile,)
     return build_A_matrix(obs, ctx, diag=bool(diag), config=config)
 
+# The 53 existing batch arrays keep their positions. Active modes append these
+# arrays in order. The second base array always retains the LOS statistic.
+PM_RESULT_NAMES = ("chi2_pm_radial", "chi2_pm_tangential", "chi2_pm_total", "chi2_joint", "score")
+
+PM_REFIT_NAMES = ('pm_refit_converged', 'pm_refit_iterations', 'pm_refit_seconds', 'pm_refit_weight_l1', 'chi2_refit_losvd', 'chi2_refit_pm_radial', 'chi2_refit_pm_tangential', 'chi2_refit_pm_total', 'chi2_refit_joint')
+
+def _pm_batch_options(cfg, losvd_target_mode, tracer_constraint_mode, losvd_fit_statistic):
+    # Only the explicit top-level galaxy configuration can activate PM.
+    mode = str(cfg.get("PROPER_MOTION_MODE", "off")).strip().lower()
+    if mode == "off":
+        return None
+    if mode not in ("diagnostic", "joint"):
+        raise ValueError("Invalid PROPER_MOTION_MODE")
+    if losvd_target_mode != "resolved_stars" or tracer_constraint_mode != "density_3d":
+        raise ValueError("Proper motion requires resolved_stars and density_3d")
+    if mode == "joint" and losvd_fit_statistic != "legacy_chi2":
+        raise ValueError("Joint PM requires legacy_chi2")
+    target = str(cfg.get("PROPER_MOTION_TARGET_MODE", "aperture_dispersion")).strip().lower()
+    if target != "aperture_dispersion":
+        raise ValueError("PM requires aperture_dispersion targets")
+    path = cfg.get("PROPER_MOTION_TARGETS_CSV")
+    if not isinstance(path, (str, os.PathLike)) or not path:
+        raise ValueError("Active PM requires PROPER_MOTION_TARGETS_CSV")
+    path = os.path.abspath(os.path.join(_REPO_ROOT, os.path.expanduser(os.fsdecode(path))))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    pa = cfg.get("PA_DEG")
+    if pa is None or isinstance(pa, (bool, np.bool_)) or not np.isfinite(float(pa)):
+        raise ValueError("Active PM requires finite PA_DEG")
+    nphi = cfg.get("ORBIT_PROJECTION_NPHI")
+    if not str(nphi).strip().isdecimal() or not 1 <= int(nphi) <= 64:
+        raise ValueError("Active PM requires ORBIT_PROJECTION_NPHI in 1..64")
+    refit = cfg.get("PROPER_MOTION_ENABLED") is True
+    if refit and (mode != "diagnostic" or losvd_fit_statistic != "legacy_chi2"):
+        raise ValueError("PM refit requires diagnostic ranking and legacy_chi2")
+    window = "nothing"
+    if refit:
+        from OSPM.load_config import pm_refit_settings
+        settings = pm_refit_settings(cfg)
+        if settings:
+            window = f"(component={settings['pm_refit_component_tol']!r}, joint={settings['pm_refit_joint_tol']!r}, count={settings['pm_refit_stable_iterations']})"
+    return mode, target, path, float(pa), int(nphi), window, refit
+
+def _pm_batch_result(out, mode, nbatch, refit=False):
+    if len(out) != 54:
+        raise RuntimeError(f"Active PM expected 53 base results plus PM scores, received {len(out)}")
+    base = tuple(np.asarray(value) for value in out[:-1])
+    pm = tuple(np.asarray(getattr(out[-1], name), dtype=np.float64) for name in PM_RESULT_NAMES)
+    if any(a.shape != (nbatch,) for a in (base[0], base[1], *pm)):
+        raise RuntimeError("PM batch result shape mismatch")
+    ok = base[0] == 0
+    radial, tangential, total, joint, score = (a[ok] for a in pm)
+    los = base[1][ok]
+    expected = joint if mode == "joint" else los
+    if not np.isfinite(score).all() or not np.allclose(score, expected, rtol=1e-10, atol=1e-12):
+        raise RuntimeError("PM ranking score disagrees with configured mode")
+    # A missing diagnostic must leave the LOS-only score available.
+    available = np.isfinite(total)
+    if mode == "joint" and not available.all():
+        raise RuntimeError("Accepted joint model has no finite PM score")
+    if not np.allclose(total[available], radial[available] + tangential[available], rtol=1e-10, atol=1e-12):
+        raise RuntimeError("PM component mismatch")
+    if not np.allclose(joint[available], los[available] + total[available], rtol=1e-10, atol=1e-12):
+        raise RuntimeError("Joint score mismatch")
+    if refit:
+        extra = tuple(np.asarray(getattr(out[-1], name), dtype=np.float64) for name in PM_REFIT_NAMES)
+        if any(a.shape != (nbatch,) for a in extra):
+            raise RuntimeError("Invalid PM refit array shape")
+        done = ok & (extra[0] == 1)
+        los2, rad2, tan2, total2, joint2 = (a[done] for a in extra[-5:])
+        if not np.isfinite(joint2).all() or not np.allclose(total2, rad2+tan2) or not np.allclose(joint2, los2+total2):
+            raise RuntimeError("Inconsistent PM refit components")
+        return base + pm + extra
+    return base + pm
+
+
 def evaluate_batch_theta_julia(*, thetas, obs, halo_type, stellar_model=None, surface_brightness_profile=None, Norbit=None, config=None):
     """
     Sole Python -> Julia batch-evaluation boundary.
@@ -541,6 +617,7 @@ def evaluate_batch_theta_julia(*, thetas, obs, halo_type, stellar_model=None, su
     losvd_target_mode = _normalize_losvd_target_mode(opt("LOSVD_TARGET_MODE", "losvd_target_mode", default="current"))
     losvd_conditioning = _normalize_losvd_conditioning(opt("LOSVD_CONDITIONING", "losvd_conditioning", default=None))
     losvd_fit_statistic = _normalize_losvd_fit_statistic(opt("LOSVD_FIT_STATISTIC", "losvd_fit_statistic", default=None), losvd_target_mode)
+    pm_options = _pm_batch_options(cfg, losvd_target_mode, tracer_constraint_mode, losvd_fit_statistic)
     resolved_kde_grid = int(opt("RESOLVED_KDE_GRID", "resolved_kde_grid", default=17))
     resolved_kde_width_bins = float(opt("RESOLVED_KDE_WIDTH_BINS", "resolved_kde_width_bins", default=3.0))
     resolved_vmin_kms = float(opt("RESOLVED_VMIN_KMS", "resolved_vmin_kms", default=-25.0))
@@ -763,7 +840,7 @@ def evaluate_batch_theta_julia(*, thetas, obs, halo_type, stellar_model=None, su
     _Main.seval(f"_ospm_whole_model_admission = {'true' if shared_pool.whole_model_admission else 'false'}")
     _Main.seval(f"_ospm_finishing_priority = {'true' if shared_pool.finishing_priority else 'false'}")
 
-    out = _Main.seval("""OSPMPhysicsSpherical.evaluate_batch_theta(_ospm_theta, _ospm_R, _ospm_valid, _ospm_v, _ospm_ve, _ospm_sini, _ospm_Norbit, _ospm_halo_type;
+    batch_call = """OSPMPhysicsSpherical.evaluate_batch_theta(_ospm_theta, _ospm_R, _ospm_valid, _ospm_v, _ospm_ve, _ospm_sini, _ospm_Norbit, _ospm_halo_type;
             stellar_model=_ospm_stellar_model, surface_brightness_profile=_ospm_sb_profile, tracer_constraint_mode=_ospm_tracer_constraint_mode,
             losvd_target_mode=_ospm_losvd_target_mode, losvd_conditioning=_ospm_losvd_conditioning, losvd_fit_statistic=_ospm_losvd_fit_statistic, resolved_kde_grid=_ospm_resolved_kde_grid, resolved_kde_width_bins=_ospm_resolved_kde_width_bins,
             resolved_vmin_kms=_ospm_resolved_vmin_kms, resolved_vmax_kms=_ospm_resolved_vmax_kms, resolved_bootstraps=_ospm_resolved_bootstraps,
@@ -776,9 +853,16 @@ def evaluate_batch_theta_julia(*, thetas, obs, halo_type, stellar_model=None, su
             threads_per_model=_ospm_threads_per_model, total_workers=_ospm_total_workers, reserve_workers=_ospm_reserve_workers, admission_worker_limit=_ospm_admission_worker_limit,
             dynamic_admission=_ospm_dynamic_admission, whole_model_admission=_ospm_whole_model_admission, finishing_priority=_ospm_finishing_priority,
             R_inner_pc=_ospm_R_inner_pc, velocity_edges=_ospm_velocity_edges, light_bin_edges=_ospm_light_edges, kinematic_bin_edges=_ospm_kinematic_edges,
-            Nvbin=_ospm_Nvbin, Ntheta_launch=_ospm_Ntheta_launch, halo_q_axis_ratio=_ospm_halo_q_axis_ratio, halo_params=_ospm_halo_params)""")
-    
-    return tuple(np.asarray(value) for value in out)
+            Nvbin=_ospm_Nvbin, Ntheta_launch=_ospm_Ntheta_launch, halo_q_axis_ratio=_ospm_halo_q_axis_ratio, halo_params=_ospm_halo_params"""
+    if pm_options is None:
+        out = _Main.seval(batch_call + ")")
+        return tuple(np.asarray(value) for value in out)
+
+    mode, target, path, pa, nphi, window, refit = pm_options
+    # Bind path as data, never as interpolated Julia source.
+    _Main._ospm_pm_path = path
+    batch_call += f', pm_mode="{mode}", pm_target_mode="{target}", pm_targets_csv=String(_ospm_pm_path), pm_pa_deg={pa!r}, pm_nphi={nphi}, pm_diagnostic_refit={str(refit).lower()}, pm_refit_window={window})'
+    return _pm_batch_result(_Main.seval(batch_call), mode, theta_arr.shape[1], refit)
 
 def force_at_rtheta_julia(*, r_m, theta_rad, theta, halo_type, stellar_model=None, halo_parameterization=None):
     if not USE_JULIA:

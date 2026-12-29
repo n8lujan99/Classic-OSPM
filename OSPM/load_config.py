@@ -96,6 +96,11 @@ def _build_general_defaults(local_debug):
 
         # Observable and solver policy
         "LOSVD_TARGET_MODE": "current",
+        "PROPER_MOTION_MODE": "off",
+        "PROPER_MOTION_TARGET_MODE": "aperture_dispersion",
+        "PROPER_MOTION_STARS_CSV": None,
+        "PROPER_MOTION_APERTURES_CSV": None,
+        "PROPER_MOTION_TARGETS_CSV": None,
         "MAXITER": 1500,                 # Weight-solver iteration cap
         "OBSERVABLES": {
             "NVBIN": 21,
@@ -265,6 +270,103 @@ def _validate_losvd_contract(cfg):
     cfg["LOSVD_TARGET_MODE"] = mode
 
 
+def pm_refit_settings(cfg):
+    import math
+    keys = ("PM_REFIT_COMPONENT_TOL", "PM_REFIT_JOINT_TOL", "PM_REFIT_STABLE_ITERATIONS")
+    if cfg.get("PROPER_MOTION_ENABLED") is not True or not any(k in cfg for k in keys):
+        return {}
+    values = {}
+    for k in keys[:2]:
+        x = cfg.get(k)
+        if type(x) not in (int, float) or not math.isfinite(x) or x <= 0:
+            raise ValueError(f"{k} must be finite and positive")
+        values[k.lower()] = float(x)
+    n = cfg.get(keys[2])
+    if type(n) is not int or not 1 <= n <= int(cfg.get("MAXITER", 4000)):
+        raise ValueError("PM_REFIT_STABLE_ITERATIONS must be an integer in 1..MAXITER")
+    values[keys[2].lower()] = n
+    return values
+
+
+def _validate_proper_motion_contract(cfg):
+    pm_refit_settings(cfg)
+    if "PROPER_MOTION_ENABLED" in cfg:
+        if type(cfg["PROPER_MOTION_ENABLED"]) is not bool:
+            raise ValueError("PROPER_MOTION_ENABLED must be True or False")
+        cfg["PROPER_MOTION_MODE"] = "diagnostic" if cfg["PROPER_MOTION_ENABLED"] else "off"
+        if cfg["PROPER_MOTION_ENABLED"] and cfg.get("LOSVD_FIT_STATISTIC", "legacy_chi2") != "legacy_chi2":
+            raise ValueError("Diagnostic PM refit requires legacy_chi2")
+    mode = str(cfg.get("PROPER_MOTION_MODE", "off")).strip().lower()
+    if mode not in ("off", "diagnostic", "joint"):
+        raise ValueError("PROPER_MOTION_MODE must be 'off', 'diagnostic', or 'joint'")
+    cfg["PROPER_MOTION_MODE"] = mode
+    if "OPTIMIZATION_TARGET" in cfg or cfg.get("PROPER_MOTION_ENABLED") is True:
+        objective = str(cfg.get("OPTIMIZATION_TARGET", "losvd")).strip().lower()
+        if objective not in ("losvd", "joint"):
+            raise ValueError("OPTIMIZATION_TARGET must be losvd or joint")
+        if mode == "joint":
+            raise ValueError("Use PROPER_MOTION_ENABLED=True for warm refit ranking")
+        if objective == "joint" and (cfg.get("PROPER_MOTION_ENABLED") is not True or str(cfg.get("RUN_MODE", "ai")).strip().lower() != "ai"):
+            raise ValueError("Joint ranking requires PROPER_MOTION_ENABLED=True and RUN_MODE=ai")
+        cfg["OPTIMIZATION_TARGET"] = objective
+    if mode == "off":
+        return
+
+    import csv
+    import math
+
+    target_mode = str(cfg["PROPER_MOTION_TARGET_MODE"]).strip().lower()
+    if target_mode != "aperture_dispersion":
+        raise ValueError("PROPER_MOTION_TARGET_MODE must be 'aperture_dispersion'")
+    cfg["PROPER_MOTION_TARGET_MODE"] = target_mode
+    if cfg["LOSVD_TARGET_MODE"] != "resolved_stars" or cfg.get("TRACER_CONSTRAINT_MODE") != "density_3d":
+        raise ValueError("Proper motion requires resolved_stars and density_3d constraints")
+    if mode == "joint" and str(cfg.get("LOSVD_FIT_STATISTIC", "legacy_chi2")).strip().lower() != "legacy_chi2":
+        raise ValueError("Joint proper-motion fitting currently requires LOSVD_FIT_STATISTIC='legacy_chi2'")
+    nphi = cfg.get("ORBIT_PROJECTION_NPHI", 0)
+    if not isinstance(nphi, (str, int)) or not str(nphi).strip().isdecimal() or not 1 <= int(nphi) <= 64:
+        raise ValueError("Proper motion requires an integer ORBIT_PROJECTION_NPHI from 1 to 64")
+    cfg["ORBIT_PROJECTION_NPHI"] = int(nphi)
+
+    for key in ("DISTANCE_PC", "PA_DEG", "INCLINATION_DEG"):
+        try:
+            value = float(cfg.get(key))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Proper motion requires a numeric {key}") from exc
+        if not math.isfinite(value) or isinstance(cfg[key], bool):
+            raise ValueError(f"Proper motion requires a finite {key}")
+        if key == "DISTANCE_PC" and value <= 0.0:
+            raise ValueError("DISTANCE_PC must be positive")
+        if key == "INCLINATION_DEG" and not 0.0 <= value <= 180.0:
+            raise ValueError("INCLINATION_DEG must be between 0 and 180 degrees")
+        cfg[key] = value
+
+    # Only the prepared target table is required at runtime. It includes the sector geometry.
+    key = "PROPER_MOTION_TARGETS_CSV"
+    source = cfg.get(key)
+    if not isinstance(source, (str, Path)) or not str(source).strip():
+        raise ValueError(f"{key} is required when proper motion is enabled")
+    path = Path(source).expanduser()
+    if not path.is_absolute():
+        path = OSPM_ROOT / path
+    if not path.is_file():
+        raise FileNotFoundError(f"{key} does not point to a file: {path}")
+    required = {"aperture_id", "field_id", "N_pm", "R_inner_pc", "R_outer_pc", "R_mean_pc",
+        "PA_min_deg", "PA_max_deg", "PA_mean_deg", "sigma_pm_r_kms", "sigma_pm_r_err_kms",
+        "sigma_pm_t_kms", "sigma_pm_t_err_kms"}
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        columns = reader.fieldnames or []
+        missing = required.difference(columns)
+        if missing:
+            raise ValueError(f"{key} missing aperture target columns: {sorted(missing)}")
+        if len(columns) != len(set(columns)):
+            raise ValueError(f"{key} contains duplicate column names")
+        if next(reader, None) is None:
+            raise ValueError(f"{key} contains no aperture targets")
+    cfg[key] = str(path.resolve())
+
+
 def _validate_runtime_contract(cfg):
     observables = cfg["OBSERVABLES"]
     threads_per_model = int(observables["THREADS_PER_MODEL"])
@@ -307,6 +409,7 @@ def load_config():
     _validate_parameter_contract(cfg)
     _validate_losvd_contract(cfg)
     _validate_runtime_contract(cfg)
+    _validate_proper_motion_contract(cfg)
     if cfg["NORBIT"] % 2 != 0:
         raise ValueError("Karl paired-orbit path requires even NORBIT; " f"got {cfg['NORBIT']}")
     print("[CONFIG LOAD] GALAXY =", cfg["GALAXY"])
@@ -356,6 +459,13 @@ def load_config():
             raise ValueError("Inconsistent photometric axis ratios")
 
     _ospm_os.environ["OSPM_LOSVD_CIRCULAR_PHOTOMETRY_Q"] = str(photometry_q)
+
+    # Prevent inherited shell settings from activating the legacy audit independently of config.
+    for key in ("OSPM_PM_AUDIT_PROFILE", "OSPM_PM_AUDIT_APERTURES"):
+        os.environ.pop(key, None)
+    if cfg["PROPER_MOTION_MODE"] != "off":
+        print("[CONFIG LOAD] PROPER_MOTION_MODE =", cfg["PROPER_MOTION_MODE"])
+        print("[CONFIG LOAD] PROPER_MOTION_TARGETS_CSV =", cfg["PROPER_MOTION_TARGETS_CSV"])
 
     print("[CONFIG LOAD] LOCAL_DEBUG =", cfg["LOCAL_DEBUG"])
     print("[CONFIG LOAD] HALO_TYPE =", cfg["HALO_TYPE"])

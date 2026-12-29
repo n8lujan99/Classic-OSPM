@@ -3,14 +3,24 @@
 # ========================================================================================================================
 from pathlib import Path
 import os
+
 LOCAL_DEBUG = False
 RUN_MODE = "ai"
+PROPER_MOTION_ENABLED = False  # True enables the PM refit and joint AI ranking.
+OPTIMIZATION_TARGET = "joint" if PROPER_MOTION_ENABLED and RUN_MODE == "ai" else "losvd"
+PROPER_MOTION_MODE = "diagnostic" if PROPER_MOTION_ENABLED else "off"
+PM_REFIT_COMPONENT_TOL = 2.0e-4
+PM_REFIT_JOINT_TOL = 1.0e-5
+PM_REFIT_STABLE_ITERATIONS = 10
+
 PLUNGING_RMIN_SCALE = os.environ.get("OSPM_DRACO_PLUNGING_RMIN_SCALE")
 DETERMINISTIC_SUITE = "fixed_mass" if PLUNGING_RMIN_SCALE is None else "plunging_orbits"
 PROFILE_ROOT = Path(__file__).resolve().parent
 if not PROFILE_ROOT.exists():
     raise FileNotFoundError(f"PROFILE_ROOT does not exist: {PROFILE_ROOT}")
 KARL_OBSERVABLES_CSV = PROFILE_ROOT / "Draco_karl_observables.csv"
+
+PM_PREPARED_ROOT = PROFILE_ROOT / "proper_motion" / "prepared"
 
 INITIAL_THETA = [35.87910717666423, 712.6, 0.0, 3.355077]
 
@@ -20,6 +30,9 @@ MANUAL_CSV_PATH = PROFILE_ROOT / "default" / "geometric_tests" / f"draco_{MANUAL
 
 # CHANGE FOR NEW RUNS
 PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production8_halo_only.csv"
+
+if PROPER_MOTION_ENABLED:
+    PRODUCTION_CSV_PATH = PROFILE_ROOT / "default" / "draco_chi2_RoV_production8_halo_only_pm.csv"
 
 V_SYS_KMS = -291.68214888089926
 LOSVD_SELECTION_VMIN_HELIO_KMS = -330.0
@@ -90,6 +103,12 @@ CONFIG = {
         "source": "Odenkirchen2001",
     },
     "DATA_PREP": {
+        "proper_motion": {
+            "format": "vitral_hst_relative",
+            "input_dat": str(PROFILE_ROOT / "proper_motion" / "Vitral2024" / "DRACO_STARS.dat"),
+            "bins_per_field": [4, 1],
+            "expected_counts": [49, 75, 101, 105, 34],
+        },
         "surface_brightness": {
             "input_csv": str(PROFILE_ROOT / "Draco_surface_brightness_source.csv"),
             "input_type": "surface_density_annuli",
@@ -123,6 +142,16 @@ CONFIG = {
     "SURFACE_BRIGHTNESS_CSV": str(PROFILE_ROOT / "Draco_surface_brightness.csv"),
     "KINEMATIC_BINS_CSV": str(PROFILE_ROOT / "Draco_losvd_bins_geometric.csv"),
     "DATA_CSV": str(PROFILE_ROOT / "Draco_stars.csv"),
+    "OPTIMIZATION_TARGET": OPTIMIZATION_TARGET,
+    "PROPER_MOTION_ENABLED": PROPER_MOTION_ENABLED,
+    "PM_REFIT_COMPONENT_TOL": PM_REFIT_COMPONENT_TOL,
+    "PM_REFIT_JOINT_TOL": PM_REFIT_JOINT_TOL,
+    "PM_REFIT_STABLE_ITERATIONS": PM_REFIT_STABLE_ITERATIONS,
+    "PROPER_MOTION_MODE": PROPER_MOTION_MODE,
+    "PROPER_MOTION_TARGET_MODE": "aperture_dispersion",
+    "PROPER_MOTION_STARS_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_stars_binned.csv"),
+    "PROPER_MOTION_APERTURES_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_apertures.csv"),
+    "PROPER_MOTION_TARGETS_CSV": str(PM_PREPARED_ROOT / "Draco_Vitral_PM_aperture_targets.csv"),
     "LOSVD_TARGET_MODE": "resolved_stars",
     "LOSVD_FIT_STATISTIC": "legacy_chi2",
     "LOSVD_CONDITIONING": "none",
@@ -177,3 +206,8 @@ CONFIG = {
     "EVAL_VARIANTS": ["full"],
     "CSV_PATH": str(MANUAL_CSV_PATH if LOCAL_DEBUG else PRODUCTION_CSV_PATH),
 }
+
+# Separate search histories, including fixed-theta checks.
+if PROPER_MOTION_ENABLED and RUN_MODE == "ai":
+    deck_path = Path(CONFIG["CSV_PATH"])
+    CONFIG["CSV_PATH"] = str(deck_path.with_name(f"{deck_path.stem}_c{PM_REFIT_COMPONENT_TOL:g}_j{PM_REFIT_JOINT_TOL:g}_w{PM_REFIT_STABLE_ITERATIONS}_rank_{OPTIMIZATION_TARGET}.csv"))

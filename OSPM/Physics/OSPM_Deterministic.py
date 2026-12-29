@@ -178,6 +178,38 @@ def _status_from_result(code, score, losvd_fit_statistic):
     }.get(code, "unknown_fail")
 
 
+def _pm_mode(config):
+    mode = str(config.get("PROPER_MOTION_MODE", "off")).strip().lower()
+    if mode not in ("off", "diagnostic", "joint"):
+        raise ValueError("Invalid PROPER_MOTION_MODE")
+    return mode
+
+
+def _pm_metadata(config, mode):
+    if mode == "off":
+        return None
+    import hashlib
+    from pathlib import Path
+
+    from OSPM.load_config import pm_refit_settings
+    path = Path(config["PROPER_MOTION_TARGETS_CSV"]).expanduser()
+    if not path.is_absolute():
+        path = Path(P._REPO_ROOT) / path
+    path = path.resolve()
+    return {
+        "proper_motion_mode": mode,
+        **pm_refit_settings(config),
+        **({"pm_refit_method": "losvd_seed"} if config.get("PROPER_MOTION_ENABLED") is True else {}),
+        "pm_target_mode": str(config.get("PROPER_MOTION_TARGET_MODE", "aperture_dispersion")).strip().lower(),
+        "pm_targets_csv": str(path),
+        "pm_targets_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "pm_pa_deg": float(config["PA_DEG"]),
+        "pm_projection_nphi": int(config["ORBIT_PROJECTION_NPHI"]),
+        "pm_distance_pc": float(config["DISTANCE_PC"]),
+        "pm_inclination_deg": float(config["INCLINATION_DEG"]),
+    }
+
+
 def _output_path(config):
     configured_csv = config.get("CSV_PATH", None)
 
@@ -197,6 +229,9 @@ def _output_path(config):
         name = f"{PLUNGING_CSV_STEM}_{scale_tag}.csv"
     else:
         name = FIXED_MASS_CSV_NAME if suite == "fixed_mass" else OUTPUT_CSV_NAME
+    mode = _pm_mode(config)
+    if mode != "off":
+        name = f"{os.path.splitext(name)[0]}_pm_{mode}.csv"
     return os.path.join(output_dir, name)
 
 
@@ -390,7 +425,7 @@ def _generate_plunging_set(config):
 # RESTART / OUTPUT
 # =============================================================================
 
-def _completed_model_ids(output_path, models):
+def _completed_model_ids(output_path, models, pm_metadata=None):
     if not os.path.exists(output_path):
         return set()
 
@@ -398,6 +433,22 @@ def _completed_model_ids(output_path, models):
         df = pd.read_csv(output_path)
     except pd.errors.EmptyDataError:
         return set()
+
+    if "pm_refit_stable_iterations" in df and "pm_refit_stable_iterations" not in (pm_metadata or {}):
+        raise RuntimeError("Cannot resume a buffered refit deck without its convergence settings")
+    if "pm_refit_method" in df and "pm_refit_method" not in (pm_metadata or {}):
+        raise RuntimeError("Select a separate PM refit output path")
+    if pm_metadata is not None:
+        required_pm = set(pm_metadata) | set(P.PM_RESULT_NAMES) | {"chi2", "chi2_losvd", "fit_statistic_value"}
+        if not required_pm.issubset(df.columns):
+            raise RuntimeError(f"Missing PM columns in existing suite: {output_path}")
+        for key, value in pm_metadata.items():
+            # Identical targets can be relocated between the workstation and cluster.
+            if key == "pm_targets_csv":
+                continue
+            same = np.allclose(df[key], value, rtol=1e-12, atol=1e-12) if isinstance(value, float) else df[key].eq(value).all()
+            if not same:
+                raise RuntimeError(f"PM resume mismatch for {key} in {output_path}")
 
     theta_names = ["v0", "r_c", "MBH", "ML"]
     required = ["model_id"] + theta_names
@@ -445,6 +496,11 @@ def _append_rows(output_path, rows):
     frame = pd.DataFrame(rows)
 
     write_header = not os.path.exists(output_path) or os.path.getsize(output_path) == 0
+
+    if not write_header and ("proper_motion_mode" in frame.columns or "pm_refit_converged" in frame.columns):
+        existing = pd.read_csv(output_path, nrows=0).columns
+        if not existing.equals(frame.columns):
+            raise RuntimeError(f"PM output column order mismatch: {output_path}")
 
     frame.to_csv(
         output_path,
@@ -533,7 +589,15 @@ def run_deterministic(config, physics_engine):
         raise ValueError("CHUNK_SIZE must be positive")
 
     output_path = _output_path(config)
-    completed_ids = _completed_model_ids(output_path, models)
+    pm_mode = _pm_mode(config)
+    pm_metadata = _pm_metadata(config, pm_mode)
+    completed_ids = _completed_model_ids(output_path, models, pm_metadata)
+    result_names = JULIA_RESULT_NAMES
+    if pm_metadata is not None:
+        result_names = JULIA_RESULT_NAMES + list(P.PM_RESULT_NAMES)
+        if config.get("PROPER_MOTION_ENABLED") is True:
+            result_names += list(P.PM_REFIT_NAMES)
+        score_index = result_names.index("score")
 
     pending_models = [
         model
@@ -635,6 +699,9 @@ def run_deterministic(config, physics_engine):
                 "the required status and fit-statistic arrays"
             )
 
+        if pm_metadata is not None and len(batch_result) != len(result_names):
+            raise RuntimeError(f"PM mode {pm_mode} requires {len(result_names)} batch arrays, received {len(batch_result)}")
+
         for result_index, result_array in enumerate(batch_result):
             arr = np.asarray(result_array).ravel()
 
@@ -650,7 +717,8 @@ def run_deterministic(config, physics_engine):
 
         for j, model in enumerate(batch_models):
             code = int(_scalar_at(batch_result[0], j))
-            score = float(_scalar_at(batch_result[1], j))
+            losvd_score = float(_scalar_at(batch_result[1], j))
+            score = losvd_score if pm_metadata is None else float(_scalar_at(batch_result[score_index], j))
 
             status = _status_from_result(
                 code,
@@ -665,7 +733,7 @@ def run_deterministic(config, physics_engine):
                 "MBH": float(model["MBH"]),
                 "ML": float(model["ML"]),
                 "chi2": score,
-                "chi2_losvd": score,
+                "chi2_losvd": losvd_score,
                 "fit_statistic_value": score,
                 "losvd_fit_statistic": losvd_fit_statistic,
                 "losvd_conditioning": losvd_conditioning,
@@ -683,8 +751,8 @@ def run_deterministic(config, physics_engine):
             # Known outputs get descriptive names.
             # Anything added later by Julia is still retained.
             for result_index in range(2, len(batch_result)):
-                if result_index < len(JULIA_RESULT_NAMES):
-                    name = JULIA_RESULT_NAMES[result_index]
+                if result_index < len(result_names):
+                    name = result_names[result_index]
                 else:
                     name = f"julia_result_{result_index}"
 
@@ -693,6 +761,14 @@ def run_deterministic(config, physics_engine):
                     j,
                 )
 
+            if pm_metadata is not None:
+                row.update(pm_metadata)
+                if code == 0:
+                    expected = row["chi2_joint"] if pm_mode == "joint" else losvd_score
+                    if not np.isfinite(score) or not np.isclose(score, expected, rtol=1e-10, atol=1e-12):
+                        raise RuntimeError(f"Inconsistent {pm_mode} score for model {row['model_id']}")
+            if config.get("PROPER_MOTION_ENABLED") is False:
+                row.update(dict.fromkeys(P.PM_RESULT_NAMES[:-1] + P.PM_REFIT_NAMES, np.nan))
             rows.append(row)
 
         _append_rows(output_path, rows)
